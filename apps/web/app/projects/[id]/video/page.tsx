@@ -59,6 +59,7 @@ import { VoicePanel } from "@/components/VoicePanel";
 import { ProjectAccess } from "@/components/ProjectAccess";
 import { ShareButton } from "@/components/ShareButton";
 import { useHideTopBar } from "@/components/TopBar";
+import { previewFrame } from "@/lib/previewFrame";
 import { PreviewOverlay } from "@/components/PreviewOverlay";
 import { ApplyScriptModal } from "@/components/ApplyScriptModal";
 import { GenerateScriptModal } from "@/components/GenerateScriptModal";
@@ -1085,23 +1086,19 @@ export default function VideoEditor({
     return () => ro.disconnect();
   }, [source, showRender]);
 
-  // Largest box of the video's aspect that fits the stage. With a backdrop on,
-  // the outer frame pads 1.3% / 2.6% — percentage padding is relative to the
-  // containing block's WIDTH, i.e. the stage width — so reserve that first.
-  const frameSize = useMemo(() => {
-    let { w, h } = stageSize;
-    if (!w || !h) return { w: 0, h: 0 };
-    if (spec?.background?.enabled) {
-      w -= 2 * 0.026 * stageSize.w;
-      h -= 2 * 0.013 * stageSize.w;
-    }
-    const fitW = Math.max(0, Math.min(w, h * videoAspect));
-    return { w: Math.floor(fitW), h: Math.floor(fitW / videoAspect) };
-  }, [stageSize, videoAspect, spec?.background?.enabled]);
-  // the whole frame's width (video + backdrop padding) — the playback bar matches it
-  const frameOuterW = frameSize.w
-    ? Math.round(frameSize.w + (spec?.background?.enabled ? 2 * 0.026 * stageSize.w : 0))
-    : 0;
+  // Largest box of the video's aspect that fits the stage, laid out as the render
+  // lays out the final video (see lib/previewFrame). `frameOuter` is the whole
+  // output frame when it is bigger than the video box.
+  const { outer: frameOuter, video: frameSize } = useMemo(
+    () =>
+      previewFrame(stageSize, videoAspect, {
+        background: !!spec?.background?.enabled,
+        fixed16x9: spec?.video_shape === "16:9" && spec.aspect === "16:9",
+      }),
+    [stageSize, videoAspect, spec?.background?.enabled, spec?.video_shape, spec?.aspect],
+  );
+  // the whole frame's width — the playback bar matches it
+  const frameOuterW = frameOuter ? frameOuter.w : frameSize.w;
 
   const addElement = useCallback(
     (type: EditElement["type"], mediaKey?: string) => {
@@ -1824,6 +1821,20 @@ export default function VideoEditor({
               </option>
             ))}
           </select>
+          {spec.aspect === "16:9" && (
+            <select
+              value={spec.video_shape ?? "source"}
+              onChange={(e) =>
+                setSpec({ ...spec, video_shape: e.target.value as "source" | "16:9" })
+              }
+              aria-label="Video shape"
+              title="Video shape — the whole recording is always kept. Match recording uses the recording's own shape. 16:9 keeps a fixed widescreen frame and fills any space around the recording with your background, or black if none is on. Changing it re-exports scenes unless the recording is already 16:9."
+              className="rounded-lg border border-[var(--border)] bg-[var(--card)] px-2 py-1.5 text-xs text-[var(--text-2)]"
+            >
+              <option value="source">Shape: match recording</option>
+              <option value="16:9">Shape: 16:9</option>
+            </select>
+          )}
           <select
             value={spec.export?.resolution ?? "source"}
             onChange={(e) =>
@@ -2594,7 +2605,8 @@ export default function VideoEditor({
                     className="relative flex items-center justify-center overflow-hidden rounded-2xl shadow-lg"
                     style={{
                       background: bgOn ? bgCss : "#000",
-                      padding: bgOn ? "1.3% 2.6%" : undefined,
+                      width: frameOuter?.w,
+                      height: frameOuter?.h,
                     }}
                   >
                     {/* the video box: explicit size (see frameSize) so the overlay's

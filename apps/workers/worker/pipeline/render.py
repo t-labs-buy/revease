@@ -21,6 +21,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import cv2
+import numpy as np
 from sqlalchemy import select
 
 from app.db import SessionLocal
@@ -56,14 +58,45 @@ def output_dims(aspect: str, short: int) -> tuple[int, int]:
 
 
 def export_dims(spec: dict[str, Any], source_dims: tuple[int, int] | None) -> tuple[int, int]:
-    """The export frame from the spec's aspect + export resolution. Pure."""
+    """The export frame from the spec's video shape + export resolution. Pure.
+
+    "Match recording" (the default, and what every older project gets) follows
+    the recording's own proportions. The frame used to be forced to 16:9 and the
+    picture enlarged to cover it, so a 16:10 laptop recording came out zoomed in
+    by 11% with its top and bottom cut off, unlike the preview."""
     aspect = spec.get("aspect", "16:9")
     res = str((spec.get("export") or {}).get("resolution") or DEFAULT_RESOLUTION)
     if res == "source" and source_dims:
         short = min(max(min(source_dims), 720), 2160)
     else:
         short = RESOLUTIONS.get(res, RESOLUTIONS[FALLBACK_RESOLUTION])
+    if matches_recording(spec) and source_dims and min(source_dims) > 0:
+        k = short / min(source_dims)
+        return (_even(source_dims[0] * k), _even(source_dims[1] * k))
     return output_dims(aspect, short)
+
+
+def matches_recording(spec: dict[str, Any]) -> bool:
+    """Whether the frame follows the recording. Portrait / square specs keep
+    their fixed frame and their old cover-crop; only the 16:9 default changes."""
+    return spec.get("aspect", "16:9") == "16:9" and spec.get("video_shape") != "16:9"
+
+
+def picture_box(spec: dict[str, Any], source_dims: tuple[int, int] | None,
+                frame: tuple[int, int]) -> tuple[int, int] | None:
+    """The size the whole recording is drawn at when it must sit INSIDE a fixed
+    16:9 frame, or None when it fills the frame (nothing changes for that clip,
+    its cache hash included). Half a percent of slack ignores rounding, such as
+    1366x768. Pure."""
+    if spec.get("aspect", "16:9") != "16:9" or spec.get("video_shape") != "16:9":
+        return None
+    if not source_dims or min(source_dims) <= 0:
+        return None
+    w, h = frame
+    ar = source_dims[0] / source_dims[1]
+    if abs(ar / (w / h) - 1) <= 0.005:
+        return None
+    return (_even(min(w, h * ar)), _even(min(h, w / ar)))
 
 
 def export_quality(spec: dict[str, Any]) -> tuple[str, str, str]:
@@ -139,6 +172,48 @@ BG_PRESETS: dict[str, tuple[str, str | None]] = {
     "light": ("e2e8f0", "f8fafc"),
 }
 BG_INSET = 0.88  # recording occupies 88% of the frame when a backdrop is on
+# Corners of a picture on a backdrop, as a share of its width: the editor's
+# preview rounds its video box by about this much. In a clip's hash only when a
+# backdrop is on, so a video without one re-renders nothing.
+CORNER_RADIUS = 0.014
+ROUNDED = "rounded1"
+
+
+def corner_radius(width: int) -> int:
+    """Corner radius in pixels for a picture this wide on a backdrop. Pure."""
+    return max(2, round(width * CORNER_RADIUS))
+
+
+def _corner_mask(w: int, h: int, work: Path) -> Path:
+    """A w x h greyscale mask, white inside rounded corners. Used with alphamerge
+    because ffmpeg's per-pixel geq is far too slow on full-size frames. Drawn at
+    4x and shrunk so the curve has soft edges instead of jagged ones."""
+    path = work / f"corners_{w}x{h}.png"
+    if path.exists():
+        return path
+    r = corner_radius(w) * 4
+    W, H = w * 4, h * 4
+    big = np.zeros((H, W), np.uint8)
+    big[r:H - r, :] = 255
+    big[:, r:W - r] = 255
+    for cx, cy in ((r, r), (W - r - 1, r), (r, H - r - 1), (W - r - 1, H - r - 1)):
+        cv2.circle(big, (cx, cy), r, 255, -1)
+    work.mkdir(parents=True, exist_ok=True)
+    tmp = work / f".corners_{w}x{h}.tmp.png"  # complete files only, under the final name
+    if not cv2.imwrite(str(tmp), cv2.resize(big, (w, h), interpolation=cv2.INTER_AREA)):
+        raise RuntimeError(f"could not write corner mask {tmp}")
+    tmp.replace(path)
+    return path
+
+
+def _is_opaque_image(path: Path) -> bool:
+    """False for media with see-through pixels (a cut-out logo has no rectangle
+    to round, and alphamerge would replace its transparency) or that OpenCV can't
+    read: leaving the corners square is the safe answer."""
+    img = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+    if img is None:
+        return False
+    return not (img.ndim == 3 and img.shape[2] == 4 and int(img[:, :, 3].min()) < 255)
 
 
 def _bg_source(style: str | None, dims: tuple[int, int]) -> str:
@@ -470,7 +545,7 @@ def _zoom_ease_s(zoom: dict) -> float:
 def _render_segment(seg, seg_tl, src_video, dims, captions, font, work: Path,
                     crops=None, elements=None, logo: Path | None = None,
                     logo_pos: str = "Top Right", background: dict | None = None,
-                    zooms=None) -> tuple[Path, bool]:
+                    zooms=None, picture: tuple[int, int] | None = None) -> tuple[Path, bool]:
     """Return (clip_path, rendered_now). Reuses a cached clip when the content hash
     matches — this is what makes regenerate touch only changed segments.
 
@@ -538,11 +613,19 @@ def _render_segment(seg, seg_tl, src_video, dims, captions, font, work: Path,
     clip_hash = _sha("v19", seg.get("step_id"), script, tts_path.name, zoom_eff,
                      dims, captions, font, seg.get("screenshot"), seg.get("source_start_ms"),
                      seg.get("source_end_ms"), round(dur_s, 3), use_footage,
-                     crop_eff, crop_windows, elements, str(logo), logo_pos, background, zoom_windows)
+                     crop_eff, crop_windows, elements, str(logo), logo_pos, background, zoom_windows,
+                     # only when set: a clip that fills its frame keeps its old hash
+                     *([list(picture)] if picture else []),
+                     *([ROUNDED] if background and background.get("enabled") else []))
     clip = work / f"seg_{seg_tl.index:03d}_{clip_hash}.mp4"
     if clip.exists():
         return clip, False  # reused — unchanged since last render
 
+    # Footage, zoom, captions and elements are all built at the picture's own
+    # size, and the space around it is added last. Padding first would zoom the
+    # bars along with the picture and carry black onto a backdrop.
+    frame = dims
+    dims = picture or frame
     w, h = dims
     parts: list[str] = []
     if use_footage:
@@ -643,7 +726,8 @@ def _render_segment(seg, seg_tl, src_video, dims, captions, font, work: Path,
     for image_path in image_inputs:
         cmd += ["-loop", "1", "-framerate", str(FPS), "-i", str(image_path)]
         idx += 1
-    logo_idx = bg_idx = None
+    logo_idx = bg_idx = mask_idx = None
+    inset_w, inset_h = int(dims[0] * BG_INSET), int(dims[1] * BG_INSET)
     if logo is not None:
         logo_idx = idx
         idx += 1
@@ -651,32 +735,51 @@ def _render_segment(seg, seg_tl, src_video, dims, captions, font, work: Path,
     if bg_on:
         bg_idx = idx
         idx += 1
-        cmd += ["-f", "lavfi", "-i", _bg_source(background.get("style"), dims)]
+        cmd += ["-f", "lavfi", "-i", _bg_source(background.get("style"), frame)]
+        mask_idx = idx
+        idx += 1
+        cmd += ["-loop", "1", "-framerate", str(FPS), "-i", str(_corner_mask(inset_w, inset_h, work))]
 
     steps = [f"[0:v]{vf}[main]"]
     last = "main"
+
+    def image_steps(label: str) -> str:
+        """Lay the image elements over `label`; returns the resulting label."""
+        for item in image_overlays:
+            image_idx, image_x, image_y, image_w, image_h = item[:5]
+            enable_expr = item[5] if len(item) > 5 else None
+            image_label = f"elimg{image_idx}"
+            steps.append(
+                f"[{image_idx}:v]format=rgba,scale={image_w}:{image_h}:force_original_aspect_ratio=decrease,"
+                f"pad={image_w}:{image_h}:(ow-iw)/2:(oh-ih)/2:color=0x00000000[{image_label}]"
+            )
+            overlay_opt = f"overlay={image_x}:{image_y}:eof_action=repeat:shortest=0"
+            if enable_expr:
+                overlay_opt += f":enable='{enable_expr}'"
+            steps.append(f"[{label}][{image_label}]{overlay_opt}[{image_label}out]")
+            label = f"{image_label}out"
+        return label
+
+    # Element coordinates are relative to the picture, so with a picture box the
+    # images go on before the space around it is added.
+    if picture:
+        last = image_steps(last)
     if bg_on:
-        steps.append(f"[{last}]scale=iw*{BG_INSET}:ih*{BG_INSET}[inset]")
+        steps.append(f"[{last}]scale={inset_w}:{inset_h},format=rgba[insetsq]")
+        steps.append(f"[{mask_idx}:v]format=gray[corners]")
+        steps.append("[insetsq][corners]alphamerge[inset]")
         steps.append(f"[{bg_idx}:v][inset]overlay=(W-w)/2:(H-h)/2[backed]")
         last = "backed"
+    elif picture:
+        steps.append(f"[{last}]pad={frame[0]}:{frame[1]}:(ow-iw)/2:(oh-ih)/2:color=black[boxed]")
+        last = "boxed"
     if logo_idx is not None:
-        lh = int(dims[1] / 9)
+        lh = int(frame[1] / 9)
         steps.append(f"[{logo_idx}:v]scale=-1:{lh}[lg]")
         steps.append(f"[{last}][lg]overlay={_overlay_xy(logo_pos)}[branded]")
         last = "branded"
-    for item in image_overlays:
-        image_idx, image_x, image_y, image_w, image_h = item[:5]
-        enable_expr = item[5] if len(item) > 5 else None
-        image_label = f"elimg{image_idx}"
-        steps.append(
-            f"[{image_idx}:v]format=rgba,scale={image_w}:{image_h}:force_original_aspect_ratio=decrease,"
-            f"pad={image_w}:{image_h}:(ow-iw)/2:(oh-ih)/2:color=0x00000000[{image_label}]"
-        )
-        overlay_opt = f"overlay={image_x}:{image_y}:eof_action=repeat:shortest=0"
-        if enable_expr:
-            overlay_opt += f":enable='{enable_expr}'"
-        steps.append(f"[{last}][{image_label}]{overlay_opt}[{image_label}out]")
-        last = f"{image_label}out"
+    if not picture:
+        last = image_steps(last)
     # The overlays above can change the frame rate (they follow their first
     # input) — re-pin it so every scene clip is FPS regardless of composition.
     steps.append(f"[{last}]fps={FPS}[vout]")
@@ -774,14 +877,30 @@ def _has_audio(path: Path) -> bool:
     return proc.returncode == 0 and bool(proc.stdout.strip())
 
 
+def insert_fit(item: dict) -> str:
+    """How an inserted clip meets the frame: "contain" shows it whole, "cover"
+    fills the frame and cuts what doesn't fit. Pure.
+
+    A video shows whole unless the user chose "fill". "cover" is NOT that choice:
+    the Media tab saved it on every video without asking, and now that the frame
+    follows the recording it would cut a 16:9 intro in a 16:10 video. Images keep
+    their own long-standing rule and setting."""
+    if item.get("type") == "video":
+        return "cover" if item.get("fit") == "fill" else "contain"
+    return "contain" if item.get("fit") == "contain" or item.get("nobg") else "cover"
+
+
 def _render_media_card(media_key: str, media_type: str, duration_ms: int, dims: tuple[int, int], work: Path,
                        tag: str, *, trim_start_ms: int = 0, trim_end_ms: int | None = None,
-                       keep_audio: bool = True, fit: str = "cover") -> tuple[Path, int]:
+                       keep_audio: bool = True, fit: str = "cover",
+                       background: dict | None = None) -> tuple[Path, int]:
     """Normalize an inserted image or video (intro/outro/between scenes) to a
     concat-ready clip. A video plays its trimmed window with its own sound
     (unless muted); an image holds for `duration_ms`. fit="contain" letterboxes
     onto the dark card colour instead of cropping — for cut-out logos and
-    portrait media, where a cover crop would cut the subject off."""
+    portrait media, where a cover crop would cut the subject off. With a project
+    backdrop on, whole media sits on it, inset like the scenes so it shows on all
+    four sides. Without one, a whole video goes on black and an image on the card."""
     source = store.fetch(media_key)
     if source is None:
         raise FileNotFoundError(f"inserted media missing: {media_key}")
@@ -798,7 +917,18 @@ def _render_media_card(media_key: str, media_type: str, duration_ms: int, dims: 
     # the track is downmixed to the scene clips' layout (see AUDIO_CHANNELS) —
     # "v4" in the hash retires the stereo clips older renders cached.
     keep_audio = bool(keep_audio) and media_type == "video" and _has_audio(source)
-    chash = _sha("v4", tag, media_key, media_type, dur_ms, t0, dims, keep_audio, fit)
+    # Only whole media depends on the backdrop, so filled clips and images with
+    # no backdrop keep their old hash and re-render nothing.
+    whole_video = fit == "contain" and media_type == "video"
+    backdrop = background if fit == "contain" and (background or {}).get("enabled") else None
+    # Rounded like the scenes, unless the media is see-through (see _is_opaque_image).
+    src_dims = _probe_dims(source) if backdrop else None
+    rounded = bool(src_dims) and (media_type == "video" or _is_opaque_image(source))
+    if backdrop:
+        gap = ("inset", backdrop.get("style"), *([ROUNDED] if rounded else []))
+    else:
+        gap = ("black",) if whole_video else ()
+    chash = _sha("v4", tag, media_key, media_type, dur_ms, t0, dims, keep_audio, fit, *gap)
     clip = work / f"{tag}_{chash}.mp4"
     if clip.exists():
         return clip, dur_ms
@@ -810,10 +940,23 @@ def _render_media_card(media_key: str, media_type: str, duration_ms: int, dims: 
         inputs += ["-f", "lavfi", "-i", f"anullsrc=r={AUDIO_RATE}:cl=mono"]
         audio_map = ["-map", "1:a:0"]
     if fit == "contain":
-        inputs += ["-f", "lavfi", "-i", f"color=c=0x0b0f1a:s={w}x{h}:r={FPS}"]
+        if backdrop:
+            gap_src = _bg_source(backdrop.get("style"), dims)
+        else:
+            gap_src = f"color=c={'black' if whole_video else '0x0b0f1a'}:s={w}x{h}:r={FPS}"
+        inputs += ["-f", "lavfi", "-i", gap_src]
         bg_idx = 2 if not keep_audio else 1
-        graph = (f"[0:v]scale={w}:{h}:force_original_aspect_ratio=decrease,format=rgba[fg];"
-                 f"[{bg_idx}:v][fg]overlay=(W-w)/2:(H-h)/2:shortest=1,fps={FPS},setsar=1,format=yuv420p[v]")
+        box_w, box_h = (int(w * BG_INSET), int(h * BG_INSET)) if backdrop else (w, h)
+        if rounded:
+            # the exact fitted size, so the mask's corners land on the picture's
+            ratio = min(box_w / src_dims[0], box_h / src_dims[1])
+            fit_w, fit_h = max(2, int(src_dims[0] * ratio)), max(2, int(src_dims[1] * ratio))
+            inputs += ["-loop", "1", "-framerate", str(FPS), "-i", str(_corner_mask(fit_w, fit_h, work))]
+            graph = (f"[0:v]scale={fit_w}:{fit_h},format=rgba[sq];[{bg_idx + 1}:v]format=gray[corners];"
+                     f"[sq][corners]alphamerge[fg];")
+        else:
+            graph = f"[0:v]scale={box_w}:{box_h}:force_original_aspect_ratio=decrease,format=rgba[fg];"
+        graph += f"[{bg_idx}:v][fg]overlay=(W-w)/2:(H-h)/2:shortest=1,fps={FPS},setsar=1,format=yuv420p[v]"
     else:
         graph = (f"[0:v]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},"
                  f"fps={FPS},setsar=1,format=yuv420p[v]")
@@ -830,7 +973,8 @@ def _render_media_card(media_key: str, media_type: str, duration_ms: int, dims: 
 
 
 def _render_insert(item: dict, dims: tuple[int, int], font: str | None, work: Path,
-                   brand: dict | None, logo: Path | None) -> tuple[Path, int] | None:
+                   brand: dict | None, logo: Path | None,
+                   background: dict | None = None) -> tuple[Path, int] | None:
     """One inserted clip (editspec.effective_inserts item) -> (clip, duration).
     Missing media (a deleted library asset) is skipped with a warning instead
     of failing the whole export."""
@@ -845,7 +989,7 @@ def _render_insert(item: dict, dims: tuple[int, int], font: str | None, work: Pa
             dims, work, tag, trim_start_ms=int(item.get("trim_start_ms") or 0),
             trim_end_ms=int(item["trim_end_ms"]) if item.get("trim_end_ms") else None,
             keep_audio=item.get("keep_audio", True) is not False,
-            fit="contain" if item.get("fit") == "contain" or item.get("nobg") else "cover",
+            fit=insert_fit(item), background=background,
         )
     except FileNotFoundError as e:
         log.warning("%s — skipping that insert", e)
@@ -1134,7 +1278,9 @@ def run_render(render_job_id: str) -> dict:
             .order_by(WorkflowGraphRow.version.desc())
         )
         src_video, src_session_id = _find_source_video(db, vp.project_id)
-        dims = export_dims(spec, _probe_dims(src_video) if src_video else None)
+        src_dims = _probe_dims(src_video) if src_video else None
+        dims = export_dims(spec, src_dims)
+        picture = picture_box(spec, src_dims, dims)
         quality, final_crf, final_preset = export_quality(spec)
 
         segs = spec.get("segments", [])
@@ -1281,7 +1427,7 @@ def run_render(render_job_id: str) -> dict:
             for sl, item in slots:
                 if sl != slot:
                     continue
-                got = _render_insert(item, dims, font, work, brand, logo)
+                got = _render_insert(item, dims, font, work, brand, logo, spec.get("background"))
                 if got is None:
                     continue
                 clip_path, dur = got
@@ -1297,7 +1443,8 @@ def run_render(render_job_id: str) -> dict:
             report(0.15 + 0.7 * i / n_segs, f"Rendering scene {i + 1} of {len(segs)}…")
             clip, did = _render_segment(s, seg_tl, src_video, dims, captions, font, work,
                                         crops=crops, elements=elements, logo=logo, logo_pos=logo_pos,
-                                        background=spec.get("background"), zooms=tl_zooms)
+                                        background=spec.get("background"), zooms=tl_zooms,
+                                        picture=picture)
             clips.append(clip)
             slot_ms.append(seg_tl.out_duration_ms)
             placed.append(Placed("scene", clock, clock + seg_tl.out_duration_ms,
@@ -1358,6 +1505,7 @@ def run_render(render_job_id: str) -> dict:
             "inserts": inserts_done,
             "overlays": len(overlays),
             "aspect": spec.get("aspect"),
+            "video_shape": "recording" if matches_recording(spec) else spec.get("video_shape"),
             "quality": quality,
             "dims": list(dims),
         }

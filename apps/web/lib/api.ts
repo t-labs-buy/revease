@@ -1257,6 +1257,9 @@ export interface EditSpec {
   title: string;
   voice: { voice_id: string; speed: number; use_original?: boolean };
   aspect: "16:9" | "9:16" | "1:1";
+  // the final video's frame; missing means "source" (match the recording). The
+  // whole picture is kept either way: "16:9" adds space around it, never cuts it.
+  video_shape?: "source" | "16:9";
   // how the final file is encoded; clips are near-lossless regardless
   export?: { quality: ExportQuality; resolution: ExportResolution };
   intro: IntroOutroCard;
@@ -1313,7 +1316,9 @@ export interface MediaInsert {
   trim_start_ms?: number;
   trim_end_ms?: number;
   keep_audio?: boolean;
-  fit?: "cover" | "contain";
+  // images: "contain" | "cover". Videos show whole unless "fill"; a saved "cover"
+  // on a video was never the user's choice, so it also means whole.
+  fit?: "cover" | "contain" | "fill";
 }
 
 export type OverlayRange = "all" | "body" | { start_ms: number; end_ms: number };

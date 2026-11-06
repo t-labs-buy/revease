@@ -179,7 +179,8 @@ def test_export_dims_follow_resolution_and_aspect():
     assert export_dims({"aspect": "16:9", "export": {"resolution": "source"}}, (640, 360)) == (1280, 720)
     assert export_dims({"aspect": "16:9", "export": {"resolution": "source"}}, None) == (1920, 1080)
     # an odd-sized window share (libx264 would refuse 1872x1053)
-    assert export_dims({"aspect": "16:9"}, (1850, 1053)) == (1870, 1052)
+    assert export_dims({"aspect": "16:9"}, (1850, 1053)) == (1850, 1052)  # follows the recording
+    assert export_dims({"video_shape": "16:9"}, (1850, 1053)) == (1870, 1052)  # fixed 16:9 frame
     assert output_dims("9:16", 1053) == (1052, 1870)
     assert export_dims({"aspect": "16:9", "export": {"resolution": "nope"}}, None) == (1920, 1080)
 

@@ -137,7 +137,7 @@ export function MediaPanel({
       duration_ms: a.kind === "video" ? a.duration_ms || 3000 : 3000,
       media_ms: a.duration_ms ?? undefined,
       keep_audio: a.kind === "video" ? a.has_audio : undefined,
-      fit: a.kind === "image" ? "contain" : "cover",
+      fit: "contain", // shown whole; both kinds can opt into filling the frame
     };
     setInserts([...inserts, it]);
   }
@@ -629,6 +629,17 @@ function InsertRow({
                 {asset && !asset.has_audio ? "This clip has no sound" : "Play the clip's own audio"}
               </label>
             </div>
+            <div className={row}>
+              <span className={lbl}>Video fit</span>
+              <select
+                value={it.fit === "fill" ? "fill" : "contain"}
+                onChange={(e) => onPatch({ fit: e.target.value as "fill" | "contain" })}
+                className="input h-8 min-w-0 text-xs"
+              >
+                <option value="contain">Whole video, background fills any gap</option>
+                <option value="fill">Fill the frame (crop edges)</option>
+              </select>
+            </div>
           </>
         )}
 
@@ -640,7 +651,7 @@ function InsertRow({
               onChange={(e) => onPatch({ fit: e.target.value as "cover" | "contain" })}
               className="input h-8 min-w-0 text-xs"
             >
-              <option value="contain">Whole image on a dark card</option>
+              <option value="contain">Whole image, background or dark card behind it</option>
               <option value="cover">Fill the frame (crop edges)</option>
             </select>
           </div>

@@ -200,10 +200,14 @@ def build_edit_spec(graph_json: dict[str, Any], viewport: dict[str, int] | None)
 
 def mark_dirty(old: dict[str, Any] | None, new: dict[str, Any]) -> dict[str, Any]:
     """Set per-segment `dirty` on `new` where content changed vs `old`. A voice or
-    aspect change dirties every segment (re-synth / reframe)."""
+    aspect or video-shape change dirties every segment (re-synth / reframe)."""
     old = old or {}
     old_segs = {s.get("step_id"): s for s in old.get("segments", [])}
-    global_change = (old.get("voice") != new.get("voice")) or (old.get("aspect") != new.get("aspect"))
+    global_change = (
+        old.get("voice") != new.get("voice")
+        or old.get("aspect") != new.get("aspect")
+        or old.get("video_shape") != new.get("video_shape")
+    )
     for seg in new.get("segments", []):
         prev = old_segs.get(seg.get("step_id"))
         changed = (
