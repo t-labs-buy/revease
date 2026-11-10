@@ -27,7 +27,7 @@ import numpy as np
 from sqlalchemy import select
 
 from app.db import SessionLocal
-from app.editspec import effective_inserts, effective_script, spoken_text, split_pauses
+from app.editspec import effective_inserts, effective_script, scene_voice, spoken_text, split_pauses
 from app.usage import record_event
 from app.models import MediaAsset, Project, RenderJob, VideoProject, WorkflowGraphRow
 from app.storage import store
@@ -1438,7 +1438,8 @@ def run_render(render_job_id: str) -> dict:
             _check_stop()
             report(0.15 * vi / max(1, len(segs)), f"Generating voiceover {vi + 1} of {len(segs)}…")
             audio = compute_step_audio(
-                s, work=work, src_video=src_video, pace=pace, voice=voice, use_original=use_original,
+                s, work=work, src_video=src_video, pace=pace, voice=scene_voice(voice, s),
+                use_original=use_original,
             )
             s["_audio_path"] = audio.path
             if audio.gap_ms:

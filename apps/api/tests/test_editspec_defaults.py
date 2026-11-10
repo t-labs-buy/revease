@@ -33,3 +33,34 @@ def test_click_zoom_is_off_but_keeps_its_target():
 def test_export_defaults_to_high_quality_at_the_recording_size():
     spec = build_edit_spec(GRAPH, {"w": 1280, "h": 720})
     assert spec["export"] == {"quality": "high", "resolution": "source"}
+
+
+# ---- per-scene voice ----
+
+def test_scene_voice_falls_back_to_the_project_voice():
+    from app.editspec import scene_voice
+
+    voice = {"voice_id": "af_sarah", "speed": 1.1, "use_original": False}
+    assert scene_voice(voice, {}) == voice
+    assert scene_voice(voice, {"voice_id": "  "}) == voice
+    assert scene_voice(voice, {"voice_id": 7}) == voice
+    assert scene_voice(voice, {"voice_id": "am_adam"}) == {**voice, "voice_id": "am_adam"}
+
+
+def test_voice_signature_is_unchanged_without_scene_voices():
+    from app.editspec import voice_signature
+
+    seg = {"source_start_ms": 0, "source_end_ms": 1000, "words": ["Hi"], "removed": []}
+    plain = voice_signature({"segments": [seg]})
+    assert voice_signature({"segments": [{**seg, "voice_id": ""}]}) == plain  # no key churn
+    assert voice_signature({"segments": [{**seg, "voice_id": "am_adam"}]}) != plain
+
+
+def test_changing_one_scenes_voice_dirties_only_that_scene():
+    from app.editspec import mark_dirty
+
+    segs = [{"step_id": f"s{i}", "words": ["Hi"], "removed": [], "zoom": {}} for i in range(3)]
+    old = {"voice": {"voice_id": "af_sarah"}, "segments": segs}
+    new = {"voice": {"voice_id": "af_sarah"},
+           "segments": [segs[0], {**segs[1], "voice_id": "am_adam"}, segs[2]]}
+    assert [s["dirty"] for s in mark_dirty(old, new)["segments"]] == [False, True, False]

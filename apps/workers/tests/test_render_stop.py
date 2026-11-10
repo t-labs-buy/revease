@@ -313,3 +313,45 @@ def test_stop_interrupts_a_zoom_part_way(tmp_path):
         apply_zoom(src, tmp_path / "b.mp4", scale=1.5, cx=0.5, cy=0.5, dur_s=2.0, ease_s=0.5,
                    check_stop=stop_on_tenth)
     assert calls["n"] == 10
+
+
+# ---- per-scene voice ----
+
+def test_changing_one_scenes_voice_rerenders_only_that_scene():
+    db = SessionLocal()
+    try:
+        vp = _project(db, "voices")
+        first = _job(db, vp)
+        assert render.run_render(first.id)["segments_rendered"] == 3
+        spec = dict(vp.edit_spec_json)
+        spec["segments"] = [spec["segments"][0], {**spec["segments"][1], "voice_id": "am_adam"},
+                            spec["segments"][2]]
+        vp.edit_spec_json = spec
+        db.commit()
+        stats = render.run_render(_job(db, vp).id)
+        assert stats["segments_rendered"] == 1 and stats["segments_reused"] == 2, stats
+    finally:
+        db.close()
+
+
+def test_scene_voice_reaches_the_voice_engine(monkeypatch):
+    seen = []
+    real = render.synth_step
+
+    def spy(text, **kw):
+        seen.append(kw["voice_id"])
+        return real(text, **kw)
+
+    monkeypatch.setattr(render, "synth_step", spy)
+    db = SessionLocal()
+    try:
+        vp = _project(db, "voices2", scenes=2)
+        spec = dict(vp.edit_spec_json)
+        spec["voice"] = {**spec["voice"], "voice_id": "af_sarah"}
+        spec["segments"] = [spec["segments"][0], {**spec["segments"][1], "voice_id": "am_adam"}]
+        vp.edit_spec_json = spec
+        db.commit()
+        render.run_render(_job(db, vp).id)
+        assert seen == ["af_sarah", "am_adam"]
+    finally:
+        db.close()

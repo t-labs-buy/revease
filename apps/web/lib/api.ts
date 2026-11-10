@@ -1177,6 +1177,7 @@ export interface EditSegment {
   screenshot?: string | null;
   dirty?: boolean;
   skipped?: boolean; // greyed-out: kept in place on the timeline but skipped on playback + excluded from render
+  voice_id?: string; // this scene's own voice; unset = the project voice (editspec.scene_voice)
 }
 
 export interface EditElement {

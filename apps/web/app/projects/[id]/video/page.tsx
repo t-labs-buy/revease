@@ -12,6 +12,8 @@ import {
   fetchPreviewTimeline,
   getRender,
   stopRender,
+  listVoices,
+  type Voice,
   getSessionDetail,
   getSessionStatus,
   setSessionScript,
@@ -290,6 +292,15 @@ export default function VideoEditor({
   const [voiceNonce, setVoiceNonce] = useState(0);
   const [render, setRender] = useState<RenderJob | null>(null);
   const [rendering, setRendering] = useState(false);
+  // scene whose voice picker is open (Script tab), and the voices to pick from
+  const [voicePickIdx, setVoicePickIdx] = useState<number | null>(null);
+  const [voices, setVoices] = useState<Voice[]>([]);
+  useEffect(() => {
+    listVoices()
+      .then((r) => setVoices(r.voices))
+      .catch(() => {}); // no list: the picker just offers the project voice
+  }, []);
+  const voiceName = (vid: string) => voices.find((v) => v.id === vid)?.name ?? vid;
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const [q, setQ] = useState("");
@@ -518,6 +529,7 @@ export default function VideoEditor({
         g.skipped ?? false,
         g.source_start_ms,
         g.source_end_ms,
+        g.voice_id ?? null,
       ]),
     });
   // signature of the spec the CURRENT voice track was built from
@@ -1516,6 +1528,17 @@ export default function VideoEditor({
     }
   }
 
+  /** Give scene `i` its own voice, or "" to go back to the project voice. */
+  function setSegVoice(i: number, voiceId: string) {
+    setSpec((s) => {
+      if (!s) return s;
+      const segs = [...s.segments];
+      const { voice_id: _old, ...rest } = segs[i];
+      segs[i] = voiceId ? { ...rest, voice_id: voiceId } : rest;
+      return { ...s, segments: segs };
+    });
+  }
+
   async function doRender() {
     if (!spec) return;
     setRendering(true);
@@ -2326,6 +2349,15 @@ export default function VideoEditor({
                             edited
                           </span>
                         )}
+                        {seg.voice_id && (
+                          <button
+                            onClick={() => setVoicePickIdx(voicePickIdx === i ? null : i)}
+                            title="This scene has its own voice"
+                            className="badge bg-[#1E8F8E]/10 text-[#1E8F8E]"
+                          >
+                            🎤 {voiceName(seg.voice_id)}
+                          </button>
+                        )}
                         {(() => {
                           const over = sceneOverrun(seg, spec);
                           if (!over) return null;
@@ -2346,8 +2378,8 @@ export default function VideoEditor({
                             ✏
                           </IconBtn>
                           <IconBtn
-                            title="Voice"
-                            onClick={() => setTab("AI Voice")}
+                            title="Voice for this scene"
+                            onClick={() => setVoicePickIdx(voicePickIdx === i ? null : i)}
                           >
                             🎤
                           </IconBtn>
@@ -2374,6 +2406,32 @@ export default function VideoEditor({
                           </IconBtn>
                         </div>
                       </div>
+                      {voicePickIdx === i && (
+                        <div className="mb-2 flex flex-wrap items-center gap-2 text-xs">
+                          <label htmlFor={`scene-voice-${i}`} className="text-[var(--text-3)]">
+                            Voice for this scene
+                          </label>
+                          <select
+                            id={`scene-voice-${i}`}
+                            value={seg.voice_id ?? ""}
+                            onChange={(e) => setSegVoice(i, e.target.value)}
+                            className="input h-8 min-w-0 flex-1 text-xs"
+                          >
+                            <option value="">Project voice ({voiceName(spec.voice.voice_id)})</option>
+                            {voices.map((v) => (
+                              <option key={v.id} value={v.id}>
+                                {v.name} · {v.gender}
+                                {v.accent ? ` · ${v.accent}` : ""}
+                              </option>
+                            ))}
+                          </select>
+                          {useOriginal && (
+                            <span className="w-full text-[var(--text-3)]">
+                              The original recording&apos;s voice is on, so scene voices aren&apos;t used.
+                            </span>
+                          )}
+                        </div>
+                      )}
                       {editIdx === i ? (
                         <div>
                           <textarea

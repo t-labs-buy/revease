@@ -62,3 +62,18 @@ def test_migrate_carries_edits_and_marks_dirty():
     assert segs["s3"]["dirty"] is True
     # project-level settings carried over
     assert migrated["voice"]["speed"] == 1.25
+
+
+def test_migrate_keeps_each_scenes_voice():
+    old_g = _g(1, [_s("s1", "click", "Settings", "Open settings."),
+                   _s("s2", "click", "API Keys", "Open API keys.")])
+    old_spec = build_edit_spec(old_g, {"w": 1280, "h": 720})
+    old_spec["segments"][0]["voice_id"] = "am_adam"
+    old_spec["segments"][1]["voice_id"] = "bf_emma"
+    new_g = _g(2, [_s("s1", "click", "Settings", "Open settings."),           # unchanged
+                   _s("s2", "click", "API Keys", "Open the API keys page."),  # changed words
+                   _s("s3", "click", "Create key", "New key.")])              # added
+    segs = {s["step_id"]: s for s in migrate_edit_spec(old_spec, old_g, new_g, {"w": 1280, "h": 720})["segments"]}
+    assert segs["s1"]["voice_id"] == "am_adam"
+    assert segs["s2"]["voice_id"] == "bf_emma"  # the voice choice outlives the new words
+    assert "voice_id" not in segs["s3"]  # a new scene uses the project voice

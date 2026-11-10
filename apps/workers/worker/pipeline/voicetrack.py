@@ -14,7 +14,7 @@ import subprocess
 from sqlalchemy import select
 
 from app.db import SessionLocal
-from app.editspec import voice_timeline_key, voice_track_key
+from app.editspec import scene_voice, voice_timeline_key, voice_track_key
 from app.models import VideoProject
 from app.storage import store
 from worker.pipeline.render import DEFAULT_PACE, compute_step_audio
@@ -62,7 +62,7 @@ def build_voice_track(project_id: str, voice_id: str, speed: float) -> dict:
         clip_by_id: dict[str, str] = {}
         for s in segs:
             audio = compute_step_audio(
-                s, work=work, src_video=None, pace=pace, voice=voice, use_original=False,
+                s, work=work, src_video=None, pace=pace, voice=scene_voice(voice, s), use_original=False,
             )
             clip_by_id[s["step_id"]] = audio.path
             step_inputs.append(

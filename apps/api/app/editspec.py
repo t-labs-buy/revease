@@ -80,11 +80,27 @@ def voice_signature(spec: dict[str, Any]) -> str:
     instead of serving stale audio or stale pacing."""
     payload = [
         [int(s.get("source_start_ms", 0) or 0), int(s.get("source_end_ms", 0) or 0),
-         bool(s.get("skipped")), effective_script(s.get("words", []), s.get("removed", []))]
+         bool(s.get("skipped")), effective_script(s.get("words", []), s.get("removed", [])),
+         # only when set: a project without per-scene voices keeps its old key
+         *([s["voice_id"]] if scene_voice_id(s) else [])]
         for s in spec.get("segments", [])
     ]
     raw = json.dumps([payload, spec.get("pace"), spec.get("trim")], ensure_ascii=False)
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
+
+
+def scene_voice_id(seg: dict[str, Any]) -> str | None:
+    """The scene's own voice, or None to use the project's. Pure."""
+    v = seg.get("voice_id")
+    return v.strip() if isinstance(v, str) and v.strip() else None
+
+
+def scene_voice(voice: dict[str, Any], seg: dict[str, Any]) -> dict[str, Any]:
+    """The voice a scene is spoken in: the project voice, with the scene's own
+    voice_id when it has one (speed stays the project's). Shared by the render and
+    the editor's preview track, so both speak each scene in the same voice. Pure."""
+    own = scene_voice_id(seg)
+    return {**voice, "voice_id": own} if own else voice
 
 
 def voice_track_key(project_id: str, voice_id: str, speed: float, spec: dict[str, Any]) -> str:
@@ -216,6 +232,7 @@ def mark_dirty(old: dict[str, Any] | None, new: dict[str, Any]) -> dict[str, Any
             or effective_script(prev.get("words", []), prev.get("removed", []))
             != effective_script(seg.get("words", []), seg.get("removed", []))
             or prev.get("zoom") != seg.get("zoom")
+            or scene_voice_id(prev) != scene_voice_id(seg)
             or prev.get("source_start_ms") != seg.get("source_start_ms")
             or prev.get("source_end_ms") != seg.get("source_end_ms")
         )

@@ -122,4 +122,8 @@ def migrate_edit_spec(
             seg["dirty"] = True  # re-narrated -> regenerate this segment
         else:
             seg["dirty"] = True  # added -> new segment
+        if old is not None and old.get("voice_id"):
+            # the voice picked for a scene is the user's choice, kept even when the
+            # scene's words changed on a re-record
+            seg["voice_id"] = old["voice_id"]
     return new_spec
