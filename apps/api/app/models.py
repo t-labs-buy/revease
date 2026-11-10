@@ -369,6 +369,9 @@ class RenderJob(Base):
     progress: Mapped[float | None] = mapped_column(Float, nullable=True)  # 0..1
     message: Mapped[str | None] = mapped_column(String, nullable=True)
     error_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    # 0/1 — the user clicked Stop. A flag and not a status: the worker owns `status`
+    # while it runs, and it is the worker that must clean up and write "stopped".
+    stop_requested: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_now, onupdate=_now

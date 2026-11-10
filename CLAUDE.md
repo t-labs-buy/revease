@@ -68,6 +68,7 @@ packages/workflow-graph  JSON Schema (draft 2020-12) + Python & TS validators
 - Redis `visibility_timeout` is raised to 12h (`REFRACT_CELERY_VISIBILITY_TIMEOUT_S`). At Celery's 1h default a long normalize was redelivered to a second slot and two ffmpegs wrote the same file.
 - A running stage heartbeats `Job.updated_at` every ~20s ([worker/pipeline/progress.py](apps/workers/worker/pipeline/progress.py)). `run_pipeline` drops a redelivered copy (same `pipeline_token`) while a stage is live, defers a genuinely new request until the live run ends, and takes over a stale one. The API refuses `reprocess` with 409 while live.
 - ffmpeg normalize is bounded: `-r 30` constant frame rate (browser WebM reports 1000 fps), `-threads`, a timeout, and a write to `source.part.mp4` renamed on success.
+- Stop: `POST /render/{id}/stop` sets `RenderJob.stop_requested`. A `StopWatch` thread in the worker sees it, ffmpeg is killed, everything that run made is deleted (the last finished video and its scenes stay), and the job ends `stopped` without raising, so Celery doesn't retry it. The final video is built as `part_*.mp4` and swapped in when complete, because unchanged content reuses the last video's file name.
 - Jobs, documents and renders carry `progress` (0..1) + `message`; `GET /sessions/{id}/status` adds an overall progress and ETA ([apps/api/app/progress.py](apps/api/app/progress.py)); `GET /activity` feeds the header indicator.
 
 ### Providers all degrade to offline determinism

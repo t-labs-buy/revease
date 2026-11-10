@@ -22,7 +22,9 @@ import { useAuth } from "@/contexts/AuthContext";
 const LABELS = ["", "Poor", "Fair", "Good", "Very good", "Excellent"];
 
 type Ask = { item: FeedbackDue; skippable: boolean };
-const keyOf = (d: FeedbackDue) => `${d.kind}:${d.target_id}`;
+// Per generation, not per video: target_id is the same on every regeneration, so
+// keying on it alone remembered "asked" forever and later regenerations never asked.
+const keyOf = (d: FeedbackDue) => `${d.kind}:${d.target_id}:${d.run_id ?? ""}`;
 
 export function FeedbackGate() {
   const { user } = useAuth();

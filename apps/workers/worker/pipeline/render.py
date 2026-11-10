@@ -17,6 +17,7 @@ import logging
 import re
 import subprocess
 import textwrap
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -249,10 +250,58 @@ def _font() -> str | None:
     return None
 
 
+class RenderStopped(Exception):
+    """The user clicked Stop. Not a failure: run_render ends normally, so Celery's
+    retry-on-exception doesn't start the render again."""
+
+
+# One render at a time per worker process, so one event. Set by a StopWatch thread.
+_stop_event = threading.Event()
+# Voice audio synthesized during this run, to delete if it is stopped. Audio that
+# was already cached stays: finished videos and other features may rely on it.
+# None outside a render: the voice preview track shares compute_step_audio.
+_tts_made: list[Path] | None = None
+
+
+def _check_stop() -> None:
+    if _stop_event.is_set():
+        raise RenderStopped()
+
+
+def _synth(text: str, voice: dict, pace: float):
+    r = synth_step(text, media_root=store.root, voice_id=voice["voice_id"],
+                   speed=voice.get("speed", 1.0) * pace)
+    if not r.cached and _tts_made is not None:
+        _tts_made.append(store.local_path(r.storage_key))
+    return r
+
+
+def _discard_run(work: Path | None, existing: set[str] | None) -> None:
+    """Delete everything a stopped run made: a partial render is worth nothing and
+    must not be reused. Files that were there before stay, so the last finished
+    video and the scenes it was built from are untouched."""
+    if work is not None and existing is not None and work.exists():
+        for path in work.iterdir():
+            if path.is_file() and path.name not in existing:
+                path.unlink(missing_ok=True)
+    for path in _tts_made or []:
+        path.unlink(missing_ok=True)
+
+
 def _run(cmd: list[str]) -> bool:
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    _check_stop()
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    while True:
+        try:
+            _out, stderr = proc.communicate(timeout=0.5)
+            break
+        except subprocess.TimeoutExpired:
+            if _stop_event.is_set():
+                proc.kill()
+                proc.communicate()
+                raise RenderStopped() from None
     if proc.returncode != 0:
-        log.warning("ffmpeg cmd failed: %s\n%s", " ".join(cmd), proc.stderr[-800:])
+        log.warning("ffmpeg cmd failed: %s\n%s", " ".join(cmd), stderr[-800:])
         return False
     return True
 
@@ -670,7 +719,7 @@ def _render_segment(seg, seg_tl, src_video, dims, captions, font, work: Path,
             raise RuntimeError(f"segment {seg_tl.index} zoom base render failed")
         # every window is already in clip time (see zoom_windows above); the
         # scalar args are only fallbacks for keys a window might omit
-        apply_zoom(base, zoomed, scale=1.6, cx=0.5, cy=0.5,
+        apply_zoom(base, zoomed, check_stop=_check_stop, scale=1.6, cx=0.5, cy=0.5,
                    dur_s=dur_s, ease_s=1.1, fps=FPS, crf=CRF,
                    windows=zoom_windows)
         parts = []  # geometry + timing are already baked into the zoomed clip
@@ -1183,8 +1232,7 @@ def _paused_step_audio(
             names.append(f"p{ms}")
             t += ms
         else:
-            r = synth_step(p, media_root=store.root, voice_id=voice["voice_id"],
-                           speed=voice.get("speed", 1.0) * pace)
+            r = _synth(p, voice, pace)
             local = store.local_path(r.storage_key)
             inputs.append(local)
             names.append(local.stem)
@@ -1238,8 +1286,7 @@ def compute_step_audio(
         if paused is not None:
             return paused
         script = spoken_text(script)
-    r = synth_step(script, media_root=store.root, voice_id=voice["voice_id"],
-                    speed=voice.get("speed", 1.0) * pace)
+    r = _synth(script, voice, pace)
     tts_local = store.local_path(r.storage_key)
     padded = work / f"pad{SCENE_GAP_MS}_{tts_local.stem}.wav"
     if not padded.exists():
@@ -1251,11 +1298,22 @@ def compute_step_audio(
 
 def run_render(render_job_id: str) -> dict:
     db = SessionLocal()
+    watch = work = existing = None
     try:
         job = db.get(RenderJob, render_job_id)
         if job is None:
             log.warning("render job %s not found; skipping", render_job_id)
             return {"render_job_id": render_job_id, "skipped": "render job not found"}
+        if job.status == "stopped" or job.stop_requested:  # stopped while still queued
+            job.status = "stopped"
+            db.commit()
+            return {"render_job_id": render_job_id, "stopped": True}
+        global _tts_made
+        _stop_event.clear()
+        _tts_made = []
+        from worker.pipeline.progress import StopWatch
+
+        watch = StopWatch(RenderJob, job.id, _stop_event).__enter__()
         job.status = "running"
         job.progress = 0.0
         job.message = "Preparing render…"
@@ -1305,6 +1363,7 @@ def run_render(render_job_id: str) -> dict:
         use_original = bool(voice.get("use_original")) and src_video is not None
         work = store.local_path(f"renders/{vp.id}")
         work.mkdir(parents=True, exist_ok=True)
+        existing = {p.name for p in work.iterdir()}
 
         # Click/motion auto-zoom, for scenes without an explicit (bbox/user) zoom:
         # 1) recorded click telemetry — zoom EXACTLY where the mouse clicked;
@@ -1376,6 +1435,7 @@ def run_render(render_job_id: str) -> dict:
         step_inputs = []
         tts_synth = tts_cached = 0
         for vi, s in enumerate(segs):
+            _check_stop()
             report(0.15 * vi / max(1, len(segs)), f"Generating voiceover {vi + 1} of {len(segs)}…")
             audio = compute_step_audio(
                 s, work=work, src_video=src_video, pace=pace, voice=voice, use_original=use_original,
@@ -1440,6 +1500,7 @@ def run_render(render_job_id: str) -> dict:
         add_inserts(-1)
         n_segs = max(1, len(segs))
         for i, (s, seg_tl) in enumerate(zip(segs, timeline.segments)):
+            _check_stop()
             report(0.15 + 0.7 * i / n_segs, f"Rendering scene {i + 1} of {len(segs)}…")
             clip, did = _render_segment(s, seg_tl, src_video, dims, captions, font, work,
                                         crops=crops, elements=elements, logo=logo, logo_pos=logo_pos,
@@ -1470,12 +1531,16 @@ def run_render(render_job_id: str) -> dict:
         overall = _sha([c.name for c in clips], music, overlays, quality)
         out_key = f"renders/{vp.id}/final_{overall}.mp4"
         out_path = store.local_path(out_key)
+        # Unchanged content means the same name as the last finished video, so build
+        # beside it and swap in only when complete: stopping or failing part way must
+        # not leave a damaged file where a good one was.
+        part_path = work / f"part_{overall}.mp4"
         ov_inputs, ov_graph = _overlay_graph(overlays, placed, dims)
-        ok = _run(_join_cmd(list_file, audio_list, ov_inputs, ov_graph, clock, out_path,
+        ok = _run(_join_cmd(list_file, audio_list, ov_inputs, ov_graph, clock, part_path,
                             crf=final_crf, preset=final_preset))
         if not ok and ov_graph:
             log.warning("overlay pass failed; exporting without overlays")
-            ok = _run(_join_cmd(list_file, audio_list, [], "", clock, out_path,
+            ok = _run(_join_cmd(list_file, audio_list, [], "", clock, part_path,
                                 crf=final_crf, preset=final_preset))
         if not ok:
             raise RuntimeError("concat failed")
@@ -1484,9 +1549,9 @@ def run_render(render_job_id: str) -> dict:
         # audio is remixed). Best-effort: a mix failure still delivers the video.
         if music_src is not None:
             mixed = work / f"final_{overall}_music.mp4"
-            ok = _run(_music_mix_cmd(out_path, music_src, music, clock, mixed))
+            ok = _run(_music_mix_cmd(part_path, music_src, music, clock, mixed))
             if ok and mixed.exists():
-                mixed.replace(out_path)
+                mixed.replace(part_path)
             else:
                 log.warning("music mix failed; delivering the video without music")
 
@@ -1510,6 +1575,10 @@ def run_render(render_job_id: str) -> dict:
             "dims": list(dims),
         }
         report(0.96, "Saving the video…")
+        # the last chance to stop, and read directly: the watcher can be a second behind
+        if db.scalar(select(RenderJob.stop_requested).where(RenderJob.id == job.id)):
+            raise RenderStopped()
+        part_path.replace(out_path)
         store.commit(out_key)
         heartbeat.__exit__(None, None, None)
         job.output_key = out_key
@@ -1527,15 +1596,29 @@ def run_render(render_job_id: str) -> dict:
         log.info("render done: %s", stats)
         return {"render_job_id": render_job_id, **stats}
     except Exception as e:
-        log.exception("render failed")
         if "heartbeat" in locals():
             heartbeat.__exit__(None, None, None)
+        # A killed ffmpeg can surface as any failure, so the event decides, not the type.
+        if isinstance(e, RenderStopped) or _stop_event.is_set():
+            db.rollback()
+            _discard_run(work, existing)
+            job.status = "stopped"
+            job.progress = None
+            job.message = "Stopped"
+            db.commit()
+            log.info("render %s stopped", render_job_id)
+            return {"render_job_id": render_job_id, "stopped": True}
+        log.exception("render failed")
         if "job" in dir() and job is not None:
             job.status = "error"
             job.error_json = {"error": str(e)}
             db.commit()
         raise
     finally:
+        if watch is not None:
+            watch.__exit__(None, None, None)
+            _stop_event.clear()
+            _tts_made = None
         db.close()
 
 

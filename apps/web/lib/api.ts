@@ -271,6 +271,7 @@ export interface FeedbackDue {
   target_id: string;
   project_id: string;
   project_name: string;
+  run_id?: string; // one generation; target_id is the same for every regeneration
 }
 export interface FeedbackItem {
   id: string;
@@ -1670,6 +1671,14 @@ export async function fetchPreviewTimeline(url: string): Promise<PreviewTimeline
 export async function renderVideo(projectId: string): Promise<RenderJob> {
   const r = await apiFetch(`/projects/${projectId}/video/render`, { method: "POST" });
   if (!r.ok) throw new Error(`renderVideo failed: ${r.status}`);
+  pokeActivity();
+  return r.json();
+}
+
+/** Ask a render to stop. Returns the job as it stands: "done" means it finished first. */
+export async function stopRender(jobId: string): Promise<RenderJob> {
+  const r = await apiFetch(`/render/${jobId}/stop`, { method: "POST" });
+  if (!r.ok) throw new Error(`stopRender failed: ${r.status}`);
   pokeActivity();
   return r.json();
 }

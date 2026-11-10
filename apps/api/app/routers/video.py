@@ -3,6 +3,8 @@ on export (a Celery job); preview is client-side."""
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -305,6 +307,31 @@ def voice_track_status(
         "ready": ready,
         "timeline_url": store.download_url(tkey) if ready else None,
     }
+
+
+# A running render touches updated_at every ~20s; this long without one means its
+# worker died, so nothing is left to honour the flag and the row must be closed here.
+RENDER_STALE_S = 120
+
+
+@router.post("/render/{job_id}/stop", response_model=RenderJobOut)
+def stop_render(job_id: str, user: CurrentUser, db: Session = Depends(get_session)) -> RenderJobOut:
+    """Ask a render to stop; safe to repeat. A queued job closes now. A running one
+    is flagged and its worker kills ffmpeg, deletes what this run made and writes
+    "stopped". A job that already ended is returned as it is, so the caller can see
+    a video that finished just before the click."""
+    job = owned_render_job(db, user, job_id)
+    if job.status not in ("pending", "running"):
+        return _render_out(job)
+    updated = job.updated_at if job.updated_at.tzinfo else job.updated_at.replace(tzinfo=timezone.utc)
+    stale = (datetime.now(timezone.utc) - updated).total_seconds() > RENDER_STALE_S
+    job.stop_requested = 1
+    if job.status == "pending" or stale:
+        job.status = "stopped"
+        job.message = "Stopped"
+    db.commit()
+    db.refresh(job)
+    return _render_out(job)
 
 
 @router.get("/render/{job_id}", response_model=RenderJobOut)

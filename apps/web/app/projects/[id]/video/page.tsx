@@ -11,6 +11,7 @@ import {
   downloadMedia,
   fetchPreviewTimeline,
   getRender,
+  stopRender,
   getSessionDetail,
   getSessionStatus,
   setSessionScript,
@@ -1484,9 +1485,42 @@ export default function VideoEditor({
     setVoiceNonce((n) => n + 1);
   }
 
+  // The last finished video, kept while a new one is made: Stop brings it back.
+  const lastDoneRender = useRef<RenderJob | null>(null);
+  const [stopping, setStopping] = useState(false);
+  const [stopNote, setStopNote] = useState<string | null>(null);
+
+  async function stopGenerating() {
+    if (!render || stopping) return;
+    setStopping(true);
+    try {
+      const r = await stopRender(render.id);
+      if (r.status === "done") return; // it finished first: the poll opens the video
+      if (pollRef.current) clearInterval(pollRef.current);
+      pollRef.current = null;
+      setRendering(false);
+      setGenView(false);
+      setRender(lastDoneRender.current);
+      setStopNote("Generation stopped.");
+      // the spec was saved when generation began, so the editor is not "unsaved"
+      try {
+        const v = await getVideo(id);
+        if (v?.edit_spec) setSavedSpec(v.edit_spec);
+      } catch {
+        /* non-fatal — the editor just keeps showing "Unsaved changes" */
+      }
+    } catch (e) {
+      setError(String(e)); // could not stop: stay here, generation is still running
+    } finally {
+      setStopping(false);
+    }
+  }
+
   async function doRender() {
     if (!spec) return;
     setRendering(true);
+    if (render?.status === "done") lastDoneRender.current = render;
+    setStopNote(null);
     setRender(null); // or the generate view would show the previous video until the new job lands
     setGenView(true);
     try {
@@ -1494,8 +1528,9 @@ export default function VideoEditor({
       const specAtRender = JSON.stringify(spec);
       const job = await renderVideo(id);
       setRender(job);
-      pollRef.current = setInterval(async () => {
+      const poll = setInterval(async () => {
         const r = await getRender(job.id);
+        if (pollRef.current !== poll) return; // stopped while this reply was on its way
         setRender(r);
         if (r.status === "done" || r.status === "error") {
           if (pollRef.current) clearInterval(pollRef.current);
@@ -1519,6 +1554,7 @@ export default function VideoEditor({
           }
         }
       }, 2000);
+      pollRef.current = poll;
     } catch (e) {
       setError(String(e));
       setRendering(false);
@@ -1883,6 +1919,14 @@ export default function VideoEditor({
           {error}
         </p>
       )}
+      {stopNote && (
+        <p role="status" className="mx-6 mt-3 flex items-center justify-between rounded-xl border border-[var(--border)] bg-[var(--card)] px-3 py-2 text-sm text-[var(--text-2)]">
+          {stopNote}
+          <button onClick={() => setStopNote(null)} aria-label="Dismiss" className="ml-3 text-[var(--text-3)] hover:text-[var(--text)]">
+            ✕
+          </button>
+        </p>
+      )}
 
       {/* The generate screen: full-screen over the editor from the click on. While
           rendering it shows progress; once done, the video with Download and Share;
@@ -1958,6 +2002,13 @@ export default function VideoEditor({
                 <p className="mt-4 text-[12px] text-[var(--text-3)]">
                   Only changed scenes are re-rendered, so this is quicker after small edits.
                 </p>
+                <button
+                  onClick={() => void stopGenerating()}
+                  disabled={!render || stopping}
+                  className="btn btn-secondary mt-5 px-4 py-2 text-[15px] font-semibold"
+                >
+                  {stopping ? "Stopping…" : "Stop"}
+                </button>
               </div>
             )}
           </div>

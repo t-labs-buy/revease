@@ -88,6 +88,7 @@ def list_activity(user: CurrentUser, db: Session = Depends(get_session)) -> list
             VideoProject.project_id.in_(pids),
             or_(RenderJob.status.in_(("pending", "running")),
                 RenderJob.updated_at >= (now - RECENT)),
+            RenderJob.status != "stopped",  # the user stopped it: nothing to report
         )
     ).all():
         out.append(ActivityItem(

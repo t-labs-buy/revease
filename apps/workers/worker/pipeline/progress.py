@@ -19,7 +19,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from sqlalchemy import update
+from sqlalchemy import select, update
 
 from app.db import SessionLocal
 
@@ -98,6 +98,46 @@ class Heartbeat:
 
     def __exit__(self, *exc: object) -> None:
         self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=2)
+
+
+class StopWatch:
+    """Set `event` once the row's `stop_requested` flag is on, checking every `every`
+    seconds. A thread and not a check inside the work: the longest wait is a single
+    ffmpeg run, which only something outside it can interrupt."""
+
+    def __init__(self, model: Any, row_id: str, event: threading.Event, every: float = 1.0):
+        self.model = model
+        self.row_id = row_id
+        self.event = event
+        self.every = every
+        self._done = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def _requested(self) -> bool:
+        db = SessionLocal()
+        try:
+            return bool(db.scalar(select(self.model.stop_requested).where(self.model.id == self.row_id)))
+        except Exception as e:  # a missed check is retried; never fail the work over it
+            log.debug("stop check for %s failed: %s", self.row_id, e)
+            return False
+        finally:
+            db.close()
+
+    def _loop(self) -> None:
+        while not self._done.wait(self.every):
+            if self._requested():
+                self.event.set()
+                return
+
+    def __enter__(self) -> "StopWatch":
+        self._thread = threading.Thread(target=self._loop, name=f"stopwatch-{self.row_id[:8]}", daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._done.set()
         if self._thread:
             self._thread.join(timeout=2)
 

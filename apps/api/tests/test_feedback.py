@@ -40,7 +40,8 @@ def test_required_first_then_skippable():
 
     job = _render(vp, "running")
     due = c.get("/feedback/status").json()["due"]
-    assert due == {"kind": "video", "target_id": vp, "project_id": pid, "project_name": "feedback-video"}
+    assert due == {"kind": "video", "target_id": vp, "project_id": pid, "project_name": "feedback-video",
+                   "run_id": job}
 
     # only the rating is required; blank answers are stored as empty
     assert c.post("/feedback", json={"kind": "video", "target_id": vp}).status_code == 422
@@ -58,6 +59,8 @@ def test_required_first_then_skippable():
     job2 = _render(vp, "pending")
     status_ = c.get("/feedback/status").json()
     assert status_["due"] is None and status_["optional"]["target_id"] == vp
+    # a new run, so the browser can tell it from the one already answered
+    assert status_["optional"]["run_id"] == job2 != job
     assert c.post("/feedback", json={"kind": "video", "target_id": vp, "rating": 4}).status_code == 201
     _set_render(job2, "done")
 
@@ -99,3 +102,21 @@ def test_feedback_is_private():
     assert stranger.post("/feedback", json=body).status_code == 404
     assert anon.get("/feedback/status").status_code == 401
     assert stranger.get("/admin/feedback").status_code == 403
+
+
+def test_each_document_regeneration_is_a_new_run():
+    c = make_client("feedback-doc-runs@example.com")
+    pid = c.post("/projects", json={"name": "feedback-doc-runs"}).json()["id"]
+    with SessionLocal() as db:
+        doc = Document(project_id=pid, graph_version=1, status="running", doc_json={}, doc_version=1)
+        db.add(doc)
+        db.commit()
+        doc_id = doc.id
+    first = c.get("/feedback/status").json()["due"]["run_id"]
+    assert c.post("/feedback", json={"kind": "doc", "target_id": doc_id, "rating": 4}).status_code == 201
+    with SessionLocal() as db:  # what the generate route does on a regeneration
+        row = db.get(Document, doc_id)
+        row.status, row.doc_version = "queued", 2
+        db.commit()
+    again = c.get("/feedback/status").json()["optional"]
+    assert again["target_id"] == doc_id and again["run_id"] != first

@@ -42,6 +42,10 @@ class FeedbackDue(BaseModel):
     target_id: str
     project_id: str
     project_name: str
+    # Which generation this is. target_id stays the same for every regeneration of
+    # a video/document, so the browser used it to remember "asked already" and then
+    # never asked about a later regeneration of the same one until a reload.
+    run_id: str = ""
 
 
 class FeedbackStatus(BaseModel):
@@ -80,23 +84,25 @@ def _answered(db: Session, user_id: str) -> set[tuple[str, str]]:
     return {(k, t) for k, t in rows}
 
 
-def _running(db: Session, pids: list[str]) -> list[tuple[str, str, str]]:
-    """(kind, target_id, project_id) for every generation in flight, oldest first."""
+def _running(db: Session, pids: list[str]) -> list[tuple[str, str, str, str]]:
+    """(kind, target_id, project_id, run_id) for every generation in flight, oldest
+    first. A video run is its render job; a document's version goes up on every
+    regeneration, so the pair names one run."""
     videos = db.execute(
-        select(VideoProject.id, VideoProject.project_id, RenderJob.created_at)
+        select(VideoProject.id, VideoProject.project_id, RenderJob.created_at, RenderJob.id)
         .join(RenderJob, RenderJob.video_project_id == VideoProject.id)
         .where(VideoProject.project_id.in_(pids), RenderJob.status.in_(("pending", "running")))
     ).all()
     docs = db.execute(
-        select(Document.id, Document.project_id, Document.updated_at).where(
+        select(Document.id, Document.project_id, Document.updated_at, Document.doc_version).where(
             Document.project_id.in_(pids), Document.status.in_(("queued", "running"))
         )
     ).all()
-    found = [("video", vid, pid, at) for vid, pid, at in videos] + [
-        ("doc", did, pid, at) for did, pid, at in docs
+    found = [("video", vid, pid, at, job) for vid, pid, at, job in videos] + [
+        ("doc", did, pid, at, f"{did}:{ver or 0}") for did, pid, at, ver in docs
     ]
     found.sort(key=lambda r: r[3])
-    return [(k, t, p) for k, t, p, _ in found]
+    return [(k, t, p, run) for k, t, p, _, run in found]
 
 
 @router.get("/feedback/status", response_model=FeedbackStatus)
@@ -107,12 +113,12 @@ def feedback_status(user: CurrentUser, db: Session = Depends(get_session)) -> Fe
     answered = _answered(db, user.id)
     due: FeedbackDue | None = None
     optional: FeedbackDue | None = None
-    for kind, target, pid in _running(db, pids):
+    for kind, target, pid, run in _running(db, pids):
         slot = "optional" if (kind, target) in answered else "due"
         if (due if slot == "due" else optional) is not None:
             continue
         name = db.scalar(select(Project.name).where(Project.id == pid)) or ""
-        item = FeedbackDue(kind=kind, target_id=target, project_id=pid, project_name=name)
+        item = FeedbackDue(kind=kind, target_id=target, project_id=pid, project_name=name, run_id=run)
         if slot == "due":
             due = item
         else:
@@ -135,7 +141,7 @@ def submit_feedback(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "not found")
     # a repeat answer is only taken while that video/document is regenerating
     key = (payload.kind, payload.target_id)
-    running = {(k, t) for k, t, _ in _running(db, [pid])}
+    running = {(k, t) for k, t, _, _ in _running(db, [pid])}
     if key in _answered(db, user.id) and key not in running:
         raise HTTPException(status.HTTP_409_CONFLICT, "feedback already submitted")
     row = Feedback(

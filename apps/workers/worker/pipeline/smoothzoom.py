@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
+from typing import Callable
 
 import cv2
 import numpy as np
@@ -24,7 +25,8 @@ def apply_zoom(src: Path, dst: Path, *, scale: float, cx: float, cy: float,
                dur_s: float, ease_s: float, fps: int = 30, crf: str = "18",
                shutter: float = 0.5, blur_samples: int = 4,
                start_s: float | None = None, end_s: float | None = None,
-               windows: list[dict] | None = None) -> None:
+               windows: list[dict] | None = None,
+               check_stop: Callable[[], None] | None = None) -> None:
     """Re-encode `src` with ease-in / hold / ease-out zooms toward (cx, cy).
 
     `src` must be constant-frame-rate at `fps` (callers normalize with fps=N
@@ -46,6 +48,9 @@ def apply_zoom(src: Path, dst: Path, *, scale: float, cx: float, cy: float,
     at the ramp's peak and strobe (sample-and-hold judder) no matter how exact
     the camera path is — motion blur is what reads as a smooth camera move.
     Hold frames stay perfectly sharp.
+
+    `check_stop` runs before every frame and may raise to abandon the clip: this
+    loop can take minutes, and it is not an ffmpeg run the caller could kill.
     """
     cap = cv2.VideoCapture(str(src))
     if not cap.isOpened():
@@ -106,6 +111,8 @@ def apply_zoom(src: Path, dst: Path, *, scale: float, cx: float, cy: float,
     n = 0
     try:
         while True:
+            if check_stop is not None:
+                check_stop()
             ok, frame = cap.read()
             if not ok:
                 break
