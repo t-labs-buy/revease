@@ -86,6 +86,12 @@ export default function PackagesPage() {
               <div className="p-4">
                 <div className="flex items-center gap-2">
                   <h3 className="truncate font-semibold text-[var(--text)]">{p.name}</h3>
+                  {p.shared && (
+                    <span className="flex-none rounded-full bg-[#1E8F8E]/15 px-2 py-0.5 text-[10px] font-medium text-[#1E8F8E]">
+                      Shared
+                    </span>
+                  )}
+                  {p.can_edit !== false && (
                   <button
                     onClick={() => setToDelete(p)}
                     title="Delete package"
@@ -93,10 +99,11 @@ export default function PackagesPage() {
                   >
                     ✕
                   </button>
+                  )}
                 </div>
                 <p className="mt-1 line-clamp-1 text-sm text-[var(--text-2)]">{s.intro || "—"}</p>
                 <Link href={`/library/packages/${p.id}`} className="btn btn-secondary btn-sm mt-3 w-full">
-                  Edit
+                  {p.can_edit === false ? "View" : "Edit"}
                 </Link>
               </div>
             </div>

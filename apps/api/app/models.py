@@ -441,6 +441,10 @@ class BrandPackage(Base):
     name: Mapped[str] = mapped_column(String, nullable=False)
     settings_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    # 1 = every user can see and apply it (only an admin can set this); only the
+    # owner or an admin can still edit or delete it. Integer like name_locked so the
+    # additive ADD COLUMN in init_db stays plain on SQLite and Postgres.
+    shared: Mapped[int] = mapped_column(Integer, default=0)
 
 
 class LibraryAsset(Base):

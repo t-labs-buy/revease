@@ -1112,6 +1112,18 @@ export interface BrandPackage {
   id: string;
   name: string;
   settings: Record<string, unknown>;
+  shared?: boolean; // every user can see and apply it (set by an admin)
+  can_edit?: boolean; // false for someone else's shared package
+}
+/** Admin only: show a package to every user, or stop. */
+export async function sharePackage(id: string, shared: boolean): Promise<BrandPackage> {
+  const r = await apiFetch(`/packages/${id}/share`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ shared }),
+  });
+  if (!r.ok) throw new Error(r.status === 403 ? "Only an admin can share a package." : `sharePackage failed: ${r.status}`);
+  return r.json();
 }
 export async function listPackages(scope: ListScope = "mine"): Promise<BrandPackage[]> {
   const r = await apiFetch(`/packages?scope=${scope}`, { cache: "no-store" });

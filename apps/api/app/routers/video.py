@@ -183,7 +183,8 @@ def _check_media_keys(db: Session, user, project_id: str, old: dict, new: dict) 
                 continue
         if parts[0] == "packages" and len(parts) > 2:  # a brand package's logo / intro / outro
             package = db.get(BrandPackage, parts[1])
-            if package is not None and (package.user_id == user.id or user.is_admin):
+            if package is not None and (package.user_id == user.id or user.is_admin
+                                        or package.shared):
                 continue
         if parts[0] == "library" and len(parts) > 2:
             asset = db.get(LibraryAsset, parts[1])

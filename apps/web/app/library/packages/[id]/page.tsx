@@ -8,12 +8,14 @@ import {
   getPackage,
   mediaUrl,
   previewVoice,
+  sharePackage,
   updatePackage,
   uploadMedia,
   type BrandPackage,
 } from "@/lib/api";
 import { Spinner } from "@/components/ui";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { useAuth } from "@/contexts/AuthContext";
 
 const FONTS = ["Geist", "Inter", "Arial", "Georgia"];
 const LOGO_POS = ["Top Left", "Top Center", "Top Right", "Bottom Left", "Bottom Right"];
@@ -81,6 +83,23 @@ export default function PackageEditor({ params }: { params: Promise<{ id: string
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null); // upload/preview in progress
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const { isAdmin } = useAuth();
+  const [shared, setShared] = useState(false);
+  const [sharing, setSharing] = useState(false);
+  const canEdit = pkg?.can_edit !== false;
+  useEffect(() => setShared(!!pkg?.shared), [pkg]);
+
+  async function toggleShare() {
+    setSharing(true);
+    try {
+      const p = await sharePackage(id, !shared);
+      setShared(!!p.shared);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSharing(false);
+    }
+  }
 
   useEffect(() => {
     getPackage(id)
@@ -173,20 +192,40 @@ export default function PackageEditor({ params }: { params: Promise<{ id: string
         <input
           value={f.name}
           onChange={(e) => set("name", e.target.value)}
+          disabled={!canEdit}
           className="input max-w-sm text-lg font-semibold"
         />
         <div className="ml-auto flex items-center gap-2">
-          <button
-            onClick={() => setConfirmDelete(true)}
-            className="btn btn-sm border border-red-500/40 text-red-500 hover:bg-red-500/10"
-          >
-            🗑 Delete
-          </button>
-          <button onClick={save} disabled={saving} className="btn btn-primary">
-            {saving ? "Saving…" : "Save"}
-          </button>
+          {isAdmin && (
+            <button
+              onClick={toggleShare}
+              disabled={sharing}
+              title={shared ? "Every user can see and apply this package" : "Let every user see and apply this package"}
+              className={`btn btn-sm ${shared ? "btn-secondary" : "btn-ghost border border-[var(--border)]"}`}
+            >
+              {sharing ? "…" : shared ? "Shared with everyone ✓" : "Share with everyone"}
+            </button>
+          )}
+          {canEdit && (
+            <>
+              <button
+                onClick={() => setConfirmDelete(true)}
+                className="btn btn-sm border border-red-500/40 text-red-500 hover:bg-red-500/10"
+              >
+                🗑 Delete
+              </button>
+              <button onClick={save} disabled={saving} className="btn btn-primary">
+                {saving ? "Saving…" : "Save"}
+              </button>
+            </>
+          )}
         </div>
       </div>
+      {!canEdit && (
+        <p className="mt-3 rounded-lg border border-[var(--border)] bg-[var(--hover)] px-3 py-2 text-xs text-[var(--text-2)]">
+          This package is shared with everyone. You can use it in your videos, but only its owner or an admin can change it.
+        </p>
+      )}
 
       {/* tabs */}
       <div className="mt-6 flex gap-1 border-b border-[var(--border)]">
@@ -204,6 +243,8 @@ export default function PackageEditor({ params }: { params: Promise<{ id: string
         ))}
       </div>
 
+      {/* someone else's shared package: everything shows, nothing can change */}
+      <fieldset disabled={!canEdit} className="min-w-0">
       <div className="mt-6 grid gap-6 lg:grid-cols-[1fr_300px]">
         {/* editor */}
         <div className="space-y-5">
@@ -385,10 +426,11 @@ export default function PackageEditor({ params }: { params: Promise<{ id: string
             </div>
           </div>
           <p className="mt-2 text-[11px] text-[var(--text-3)]">
-            Mention <b className="text-[var(--text-2)]">{f.name}</b> in a skill&apos;s Brand Package field to apply this.
+            Apply <b className="text-[var(--text-2)]">{f.name}</b> to a video in the editor&apos;s Background tab.
           </p>
         </div>
       </div>
+      </fieldset>
       {confirmDelete && (
         <ConfirmDialog
           title={`Delete "${f.name}"?`}
