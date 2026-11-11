@@ -16,6 +16,7 @@ from app.db import get_session
 from app.diff import migrate_edit_spec
 from app.editspec import build_edit_spec, mark_dirty, voice_timeline_key, voice_track_key
 from app.models import (
+    BrandPackage,
     CaptureSession,
     LibraryAsset,
     MediaAsset,
@@ -161,6 +162,9 @@ def _media_keys(spec: dict) -> set[str]:
     music = spec.get("music") or {}
     if isinstance(music, dict) and music.get("storage_key"):
         keys.add(str(music["storage_key"]))
+    brand = spec.get("brand") or {}
+    if isinstance(brand, dict) and brand.get("logo_key"):
+        keys.add(str(brand["logo_key"]))  # the renderer fetches it for the watermark
     return keys
 
 
@@ -176,6 +180,10 @@ def _check_media_keys(db: Session, user, project_id: str, old: dict, new: dict) 
         if parts[0] == "sessions" and len(parts) > 1:
             sess = db.get(CaptureSession, parts[1])
             if sess is not None and sess.project_id == project_id:
+                continue
+        if parts[0] == "packages" and len(parts) > 2:  # a brand package's logo / intro / outro
+            package = db.get(BrandPackage, parts[1])
+            if package is not None and (package.user_id == user.id or user.is_admin):
                 continue
         if parts[0] == "library" and len(parts) > 2:
             asset = db.get(LibraryAsset, parts[1])

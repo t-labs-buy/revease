@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { createPackage, deletePackage, listPackages, mediaUrl, type BrandPackage, type ListScope } from "@/lib/api";
 import { ScopeToggle } from "@/components/ScopeToggle";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
 
 export default function PackagesPage() {
   const router = useRouter();
@@ -12,6 +13,8 @@ export default function PackagesPage() {
   const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [scope, setScope] = useState<ListScope>("mine");
+  const [toDelete, setToDelete] = useState<BrandPackage | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const load = () => listPackages(scope).then(setPkgs).catch((e) => setError(String(e)));
   useEffect(() => {
@@ -84,7 +87,8 @@ export default function PackagesPage() {
                 <div className="flex items-center gap-2">
                   <h3 className="truncate font-semibold text-[var(--text)]">{p.name}</h3>
                   <button
-                    onClick={() => deletePackage(p.id).then(load)}
+                    onClick={() => setToDelete(p)}
+                    title="Delete package"
                     className="ml-auto text-[var(--text-3)] opacity-0 transition-opacity hover:text-red-400 group-hover:opacity-100"
                   >
                     ✕
@@ -102,6 +106,26 @@ export default function PackagesPage() {
           <p className="text-sm text-[var(--text-2)]">No packages yet — create one to brand your videos.</p>
         )}
       </div>
+      {toDelete && (
+        <ConfirmDialog
+          title={`Delete "${toDelete.name}"?`}
+          message="This can't be undone. Videos that already use this brand keep it."
+          busy={deleting}
+          onCancel={() => setToDelete(null)}
+          onConfirm={async () => {
+            setDeleting(true);
+            try {
+              await deletePackage(toDelete.id);
+              await load();
+            } catch (e) {
+              setError(String(e));
+            } finally {
+              setDeleting(false);
+              setToDelete(null);
+            }
+          }}
+        />
+      )}
     </main>
   );
 }

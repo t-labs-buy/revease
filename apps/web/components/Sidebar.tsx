@@ -29,6 +29,7 @@ import {
   IconHelp,
   IconHome,
   IconLibrary,
+  IconBrand,
   IconSettings,
   IconSparkles,
   IconUsers,
@@ -59,9 +60,9 @@ const MAIN: Item[] = [
   { href: "/library", label: "Projects", icon: IconFolder, exact: true },
   { href: "/library?kind=video", label: "Videos", icon: IconVideo, exact: true },
   { href: "/library?kind=document", label: "Documents", icon: IconDoc, exact: true },
-  // Brand packages are hidden until something applies them to a video; the
-  // pages still exist at /library/packages.
   { href: "/library/media", label: "Library", icon: IconLibrary },
+  // shown now that the editor's Background tab applies a package to a video
+  { href: "/library/packages", label: "Brand Packages", icon: IconBrand },
   { href: "/knowledge-base", label: "Knowledge Base", icon: IconBook, soon: true },
 ];
 

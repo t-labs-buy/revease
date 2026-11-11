@@ -143,3 +143,30 @@ def test_video_spec_only_accepts_media_the_editor_may_use(enqueued, monkeypatch)
     bad = patch({"overlays": [{"id": "o", "type": "image", "media_key": f"library/{theirs['id']}/normalized.png"}]})
     assert bad.status_code == 422
     assert patch({"music": {"enabled": True, "storage_key": "projects/other/music.mp3"}}).status_code == 422
+
+
+
+def test_video_spec_only_accepts_the_users_own_brand_files(enqueued, monkeypatch):
+    import app.routers.video as video_router
+
+    monkeypatch.setattr(video_router, "enqueue_voice_track", lambda *a, **k: None)
+    pid = client.post("/projects", json={"name": "brand guard"}).json()["id"]
+    from app.db import SessionLocal
+    from app.models import VideoProject, WorkflowGraphRow
+
+    with SessionLocal() as db:
+        db.add(WorkflowGraphRow(project_id=pid, version=1, graph_json={"version": 1, "title": "t", "steps": []}))
+        db.add(VideoProject(project_id=pid, graph_version=1, edit_spec_json={"segments": []}))
+        db.commit()
+    mine = client.post("/packages", json={"name": "Mine", "settings": {}}).json()["id"]
+    theirs = other_client.post("/packages", json={"name": "Theirs", "settings": {}}).json()["id"]
+
+    def patch(spec):
+        return client.patch(f"/projects/{pid}/video", json={"edit_spec": {"segments": [], **spec}})
+
+    assert patch({"brand": {"logo_key": f"packages/{mine}/logo.png"},
+                  "inserts": [{"id": "brand-intro", "type": "video", "position": "start",
+                               "media_key": f"packages/{mine}/intro.mp4"}]}).status_code == 200
+    assert patch({"brand": {"logo_key": f"packages/{theirs}/logo.png"}}).status_code == 422
+    assert patch({"inserts": [{"id": "x", "type": "video", "position": "start",
+                               "media_key": f"packages/{theirs}/intro.mp4"}]}).status_code == 422

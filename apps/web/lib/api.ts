@@ -1277,12 +1277,22 @@ export interface EditSpec {
   motion_zoom?: boolean; // auto-zoom on mouse/click activity at render time
   pace?: number; // product-video tempo for narrated scenes (1.0–1.5, default 1.1)
   background?: { enabled: boolean; style: string }; // backdrop behind the (inset) recording
+  // a brand package copied in when applied (lib/brand.ts); the renderer reads it
   brand?: {
+    package_id?: string;
+    name?: string;
+    logo_key?: string;
     logo_url?: string;
     primary_color?: string;
     accent_color?: string;
+    bg_color?: string;
+    text_color?: string;
     font?: string;
     logo_position?: string;
+    logo_size?: number; // logo height, % of the frame (render.logo_size_pct); unset = 100/9
+    // dragged spot: the logo's top-left as 0..1 of the frame (render.logo_xy); wins over logo_position
+    logo_x?: number;
+    logo_y?: number;
   };
   elements?: EditElement[];
   zooms?: ZoomRegion[]; // standalone timeline zooms; win over scene zooms where they overlap

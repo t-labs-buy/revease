@@ -166,13 +166,17 @@ ZOOM_MIN_SCENE_MS = 1_500
 # Backdrop presets behind the (inset) recording — ids match the web editor.
 BG_PRESETS: dict[str, tuple[str, str | None]] = {
     "slate": ("0b0f1a", "1e2637"),
-    "indigo": ("6d5dfb", "a855f7"),
+    # indigo and sunset once differed here from the editor's swatches, so the video
+    # came out purple / pink where the preview showed teal and navy
+    "indigo": ("1E8F8E", "16283C"),
     "ocean": ("0ea5e9", "6366f1"),
-    "sunset": ("f97316", "ec4899"),
+    "sunset": ("f97316", "16283C"),
     "forest": ("10b981", "0d9488"),
     "light": ("e2e8f0", "f8fafc"),
 }
 BG_INSET = 0.88  # recording occupies 88% of the frame when a backdrop is on
+LOGO_SIZE_DEFAULT = 100 / 9  # brand logo height, % of the frame's height (editor slider)
+LOGO_SIZE_RANGE = (3.0, 30.0)
 # Corners of a picture on a backdrop, as a share of its width: the editor's
 # preview rounds its video box by about this much. In a clip's hash only when a
 # backdrop is on, so a video without one re-renders nothing.
@@ -217,10 +221,30 @@ def _is_opaque_image(path: Path) -> bool:
     return not (img.ndim == 3 and img.shape[2] == 4 and int(img[:, :, 3].min()) < 255)
 
 
-def _bg_source(style: str | None, dims: tuple[int, int]) -> str:
+def resolve_background(spec: dict[str, Any]) -> dict[str, Any] | None:
+    """The backdrop with a "brand" style turned into the brand's own colour, so a
+    clip's hash changes when that colour does. Other backdrops come back as they
+    are, keeping their old hashes. Pure."""
+    bg = spec.get("background")
+    if not isinstance(bg, dict) or bg.get("style") != "brand":
+        return bg
+    brand = spec.get("brand") if isinstance(spec.get("brand"), dict) else {}
+    return {**bg, "color": _hex(str(brand.get("bg_color") or ""), "0b0f1a").lower()}
+
+
+def _bg_key(bg: dict) -> str:
+    """What a backdrop looks like, for clip hashes."""
+    return f"brand:{bg.get('color')}" if bg.get("style") == "brand" else str(bg.get("style"))
+
+
+def _bg_source(bg: dict | str | None, dims: tuple[int, int]) -> str:
     """lavfi source for the backdrop (gradient or flat color)."""
     w, h = dims
-    c0, c1 = BG_PRESETS.get(style or "", ("0b0f1a", "1e2637"))
+    if isinstance(bg, dict) and bg.get("style") == "brand":
+        c0, c1 = str(bg.get("color") or "0b0f1a"), None  # the brand's flat background colour
+    else:
+        style = bg.get("style") if isinstance(bg, dict) else bg
+        c0, c1 = BG_PRESETS.get(style or "", ("0b0f1a", "1e2637"))
     # r=FPS: lavfi sources default to 25 fps, and `overlay` takes its rate from
     # this (first) input — without it every backed scene came out at 25 fps.
     if not c1:
@@ -331,12 +355,14 @@ def _caption_chunks(script: str, max_chars: int = CAPTION_MAX_CHARS) -> list[str
     return out
 
 
-def _drawtext(font: str | None, textfile: Path, size: int, y: str) -> str | None:
+def _drawtext(font: str | None, textfile: Path, size: int, y: str,
+              color: str = "white", box: bool = True) -> str | None:
     if not font:
         return None
+    boxed = ":box=1:boxcolor=black@0.55:boxborderw=14" if box else ""
     return (
-        f"drawtext=fontfile={font}:textfile={textfile}:fontcolor=white:fontsize={size}"
-        f":box=1:boxcolor=black@0.55:boxborderw=14:x=(w-text_w)/2:y={y}"
+        f"drawtext=fontfile={font}:textfile={textfile}:fontcolor={color}:fontsize={size}"
+        f"{boxed}:x=(w-text_w)/2:y={y}"
     )
 
 
@@ -594,7 +620,9 @@ def _zoom_ease_s(zoom: dict) -> float:
 def _render_segment(seg, seg_tl, src_video, dims, captions, font, work: Path,
                     crops=None, elements=None, logo: Path | None = None,
                     logo_pos: str = "Top Right", background: dict | None = None,
-                    zooms=None, picture: tuple[int, int] | None = None) -> tuple[Path, bool]:
+                    zooms=None, picture: tuple[int, int] | None = None,
+                    logo_size: float = LOGO_SIZE_DEFAULT,
+                    logo_at: tuple[float, float] | None = None) -> tuple[Path, bool]:
     """Return (clip_path, rendered_now). Reuses a cached clip when the content hash
     matches — this is what makes regenerate touch only changed segments.
 
@@ -657,6 +685,7 @@ def _render_segment(seg, seg_tl, src_video, dims, captions, font, work: Path,
             "ease_s": _zoom_ease_s(zoom_eff),
         })
 
+    logo_h, logo_margin = _logo_box(dims[1], logo_size)
     # bump the version tag whenever the way a clip is composed changes (fit,
     # timing, filters…) — the inputs below can't see code changes
     clip_hash = _sha("v19", seg.get("step_id"), script, tts_path.name, zoom_eff,
@@ -665,7 +694,12 @@ def _render_segment(seg, seg_tl, src_video, dims, captions, font, work: Path,
                      crop_eff, crop_windows, elements, str(logo), logo_pos, background, zoom_windows,
                      # only when set: a clip that fills its frame keeps its old hash
                      *([list(picture)] if picture else []),
-                     *([ROUNDED] if background and background.get("enabled") else []))
+                     *([ROUNDED] if background and background.get("enabled") else []),
+                     # only off the old default (1/9 high, 28 px in): those clips keep their hash
+                     *([logo_h, logo_margin]
+                       if logo is not None and (logo_h, logo_margin) != (int(dims[1] / 9), 28)
+                       else []),
+                     *([list(logo_at)] if logo is not None and logo_at is not None else []))
     clip = work / f"seg_{seg_tl.index:03d}_{clip_hash}.mp4"
     if clip.exists():
         return clip, False  # reused — unchanged since last render
@@ -784,7 +818,7 @@ def _render_segment(seg, seg_tl, src_video, dims, captions, font, work: Path,
     if bg_on:
         bg_idx = idx
         idx += 1
-        cmd += ["-f", "lavfi", "-i", _bg_source(background.get("style"), frame)]
+        cmd += ["-f", "lavfi", "-i", _bg_source(background, frame)]
         mask_idx = idx
         idx += 1
         cmd += ["-loop", "1", "-framerate", str(FPS), "-i", str(_corner_mask(inset_w, inset_h, work))]
@@ -823,9 +857,8 @@ def _render_segment(seg, seg_tl, src_video, dims, captions, font, work: Path,
         steps.append(f"[{last}]pad={frame[0]}:{frame[1]}:(ow-iw)/2:(oh-ih)/2:color=black[boxed]")
         last = "boxed"
     if logo_idx is not None:
-        lh = int(frame[1] / 9)
-        steps.append(f"[{logo_idx}:v]scale=-1:{lh}[lg]")
-        steps.append(f"[{last}][lg]overlay={_overlay_xy(logo_pos)}[branded]")
+        steps.append(f"[{logo_idx}:v]scale=-1:{logo_h}[lg]")
+        steps.append(f"[{last}][lg]overlay={_logo_overlay_at(logo_at, logo_pos, logo_margin, frame)}[branded]")
         last = "branded"
     if not picture:
         last = image_steps(last)
@@ -842,6 +875,76 @@ def _render_segment(seg, seg_tl, src_video, dims, captions, font, work: Path,
     if not ok:
         raise RuntimeError(f"segment {seg_tl.index} render failed")
     return clip, True
+
+
+def _brand_logo(brand: dict, work: Path) -> Path | None:
+    """The brand's logo as a file ffmpeg can read: the uploaded one (logo_key), else
+    the web address (logo_url). None when there is none or ffmpeg can't read it,
+    e.g. an SVG on a build without librsvg: a missing logo beats a failed video."""
+    key = str(brand.get("logo_key") or "")
+    if key:
+        path = store.fetch(key)
+        # decoded as an image, not just probed: ffprobe "reads" a text file too, as
+        # a terminal-text video, and the overlay then fails the whole scene
+        if path is not None and cv2.imread(str(path), cv2.IMREAD_UNCHANGED) is not None:
+            return path
+        png = _svg_to_png(path, work) if path is not None else None
+        if png is not None:
+            return png
+        log.warning("brand logo %s missing or unreadable; rendering without it", key)
+        return None
+    fetched = _fetch_logo(str(brand.get("logo_url") or ""), work / "brand_logo")
+    if fetched is not None and cv2.imread(str(fetched), cv2.IMREAD_UNCHANGED) is None:
+        return _svg_to_png(fetched, work)  # an SVG address; None when it isn't one either
+    return fetched
+
+
+SVG_LOGO_HEIGHT = 512  # px; the logo is scaled down from this, so it stays sharp at 4K
+
+
+def _svg_aspect(text: str) -> float:
+    """Width / height of an SVG, from its viewBox, else its width/height attributes.
+    Logos often carry only a viewBox; rendered without a size they come out squashed."""
+    box = re.search(r'viewBox\s*=\s*["\']\s*[-\d.]+[\s,]+[-\d.]+[\s,]+([\d.]+)[\s,]+([\d.]+)', text)
+    if box:
+        w, h = box.group(1), box.group(2)
+    else:
+        wm = re.search(r'<svg[^>]*\bwidth\s*=\s*["\']\s*([\d.]+)', text)
+        hm = re.search(r'<svg[^>]*\bheight\s*=\s*["\']\s*([\d.]+)', text)
+        if not (wm and hm):
+            return 1.0
+        w, h = wm.group(1), hm.group(1)
+    try:
+        ratio = float(w) / float(h)
+    except (ValueError, ZeroDivisionError):
+        return 1.0
+    return min(max(ratio, 0.05), 20.0) if ratio > 0 else 1.0
+
+
+def _svg_to_png(path: Path, work: Path) -> Path | None:
+    """An SVG logo as a PNG (transparency kept) via ffmpeg's librsvg decoder. Named by
+    the SVG's content, so re-renders reuse it and scene hashes stay put. None when
+    it isn't an SVG, or this ffmpeg was built without librsvg (as before: no logo)."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    text = data[:65536].decode("utf-8", "ignore")
+    if "<svg" not in text:
+        return None
+    out = work / f"brand_logo_{_sha(data.hex())[:16]}.png"
+    if out.exists() and cv2.imread(str(out), cv2.IMREAD_UNCHANGED) is not None:
+        return out
+    out.parent.mkdir(parents=True, exist_ok=True)
+    h = SVG_LOGO_HEIGHT
+    w = max(2, round(h * _svg_aspect(text)))
+    ok = _run(["ffmpeg", "-y", "-v", "error", "-f", "svg_pipe", "-width", str(w), "-height", str(h),
+               "-i", str(path), "-frames:v", "1", str(out)])
+    if ok and cv2.imread(str(out), cv2.IMREAD_UNCHANGED) is not None:
+        return out
+    out.unlink(missing_ok=True)
+    log.warning("SVG logo %s could not be converted (ffmpeg without librsvg?)", path.name)
+    return None
 
 
 def _fetch_logo(url: str, dest: Path) -> Path | None:
@@ -863,6 +966,45 @@ def _fetch_logo(url: str, dest: Path) -> Path | None:
     return None
 
 
+def logo_size_pct(brand: dict | None) -> float:
+    """The brand logo's height as % of the frame (the editor's size slider),
+    clamped so a hand-edited spec can't blow it up or shrink it to nothing."""
+    try:
+        size = float((brand or {}).get("logo_size") or LOGO_SIZE_DEFAULT)
+    except (TypeError, ValueError):
+        size = LOGO_SIZE_DEFAULT
+    return min(max(size, LOGO_SIZE_RANGE[0]), LOGO_SIZE_RANGE[1])
+
+
+def logo_xy(brand: dict | None) -> tuple[float, float] | None:
+    """Where the user dragged the logo in the editor: its top-left corner as 0..1 of
+    the frame's width and height. None = use the named corner (logo_position)."""
+    b = brand or {}
+    try:
+        x, y = float(b["logo_x"]), float(b["logo_y"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return min(max(x, 0.0), 1.0), min(max(y, 0.0), 1.0)
+
+
+def _logo_overlay_at(xy: tuple[float, float] | None, position: str, margin: int,
+                     frame: tuple[int, int]) -> str:
+    """The overlay x:y for the logo: the dragged spot (kept inside the frame), else
+    the named corner. The logo's size is only known to ffmpeg, hence W-w."""
+    if xy is None:
+        return _overlay_xy(position, margin)
+    x, y = round(xy[0] * frame[0]), round(xy[1] * frame[1])
+    return f"'min({x},W-w)':'min({y},H-h)'"
+
+
+def _logo_box(frame_h: int, size_pct: float) -> tuple[int, int]:
+    """(logo height, edge margin) in pixels. The margin is 28 px of a 1080 p frame,
+    scaled with the frame like the editor preview, so both agree at any size."""
+    # the default keeps the old integer maths exactly (float 100/9 can land on 119.99…)
+    h = int(frame_h / 9) if size_pct == LOGO_SIZE_DEFAULT else round(frame_h * size_pct / 100)
+    return max(2, h), round(frame_h * 28 / 1080)
+
+
 def _overlay_xy(position: str, margin: int = 28) -> str:
     p = (position or "Top Right").lower()
     x = f"W-w-{margin}" if "right" in p else f"{margin}"
@@ -881,7 +1023,11 @@ def _render_titlecard(text, dur_ms, dims, font, work, tag, brand: dict | None = 
         return clip
     capfile = work / f"{tag}_{chash}.txt"
     capfile.write_text(textwrap.fill(text or "", width=30))
-    dt = _drawtext(font, capfile, size=int(w / 20), y="(h-th)/2")
+    # a brand card is coloured text straight on the brand gradient; the plain card
+    # keeps its white-on-dark-box look
+    dt = (_drawtext(font, capfile, size=int(w / 20), y="(h-th)/2",
+                    color="0x" + _hex(str(brand.get("text_color") or ""), "ffffff"), box=False)
+          if brand else _drawtext(font, capfile, size=int(w / 20), y="(h-th)/2"))
 
     # background: brand gradient (primary -> accent) or the default dark slate
     inputs = ["-f", "lavfi"]
@@ -974,7 +1120,7 @@ def _render_media_card(media_key: str, media_type: str, duration_ms: int, dims: 
     src_dims = _probe_dims(source) if backdrop else None
     rounded = bool(src_dims) and (media_type == "video" or _is_opaque_image(source))
     if backdrop:
-        gap = ("inset", backdrop.get("style"), *([ROUNDED] if rounded else []))
+        gap = ("inset", _bg_key(backdrop), *([ROUNDED] if rounded else []))
     else:
         gap = ("black",) if whole_video else ()
     chash = _sha("v4", tag, media_key, media_type, dur_ms, t0, dims, keep_audio, fit, *gap)
@@ -990,7 +1136,7 @@ def _render_media_card(media_key: str, media_type: str, duration_ms: int, dims: 
         audio_map = ["-map", "1:a:0"]
     if fit == "contain":
         if backdrop:
-            gap_src = _bg_source(backdrop.get("style"), dims)
+            gap_src = _bg_source(backdrop, dims)
         else:
             gap_src = f"color=c={'black' if whole_video else '0x0b0f1a'}:s={w}x{h}:r={FPS}"
         inputs += ["-f", "lavfi", "-i", gap_src]
@@ -1468,9 +1614,14 @@ def run_render(render_job_id: str) -> dict:
         brand = spec.get("brand") or None
         logo = None
         logo_pos = "Top Right"
+        logo_size = LOGO_SIZE_DEFAULT
+        logo_at = None
         if brand:
-            logo = _fetch_logo(str(brand.get("logo_url") or ""), work / "brand_logo")
+            logo = _brand_logo(brand, work)
             logo_pos = str(brand.get("logo_position") or "Top Right")
+            logo_size = logo_size_pct(brand)
+            logo_at = logo_xy(brand)
+        background = resolve_background(spec)
 
         clips: list[Path] = []
         slot_ms: list[int] = []  # each clip's length on the output clock (see _exact_audio)
@@ -1488,7 +1639,7 @@ def run_render(render_job_id: str) -> dict:
             for sl, item in slots:
                 if sl != slot:
                     continue
-                got = _render_insert(item, dims, font, work, brand, logo, spec.get("background"))
+                got = _render_insert(item, dims, font, work, brand, logo, background)
                 if got is None:
                     continue
                 clip_path, dur = got
@@ -1505,8 +1656,8 @@ def run_render(render_job_id: str) -> dict:
             report(0.15 + 0.7 * i / n_segs, f"Rendering scene {i + 1} of {len(segs)}…")
             clip, did = _render_segment(s, seg_tl, src_video, dims, captions, font, work,
                                         crops=crops, elements=elements, logo=logo, logo_pos=logo_pos,
-                                        background=spec.get("background"), zooms=tl_zooms,
-                                        picture=picture)
+                                        background=background, zooms=tl_zooms,
+                                        picture=picture, logo_size=logo_size, logo_at=logo_at)
             clips.append(clip)
             slot_ms.append(seg_tl.out_duration_ms)
             placed.append(Placed("scene", clock, clock + seg_tl.out_duration_ms,

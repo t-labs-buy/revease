@@ -531,3 +531,201 @@ def test_text_element_is_drawn_on_the_picture():
         assert _is(f[480:720, 576:1344], (255, 0, 255)).mean() > 0.01  # magenta letters in the video
     finally:
         db.close()
+
+
+# ---- brand ----
+
+def test_brand_background_resolves_to_the_brand_colour():
+    from worker.pipeline.render import resolve_background
+
+    spec = {"background": {"enabled": True, "style": "brand"}, "brand": {"bg_color": "#12AB34"}}
+    assert resolve_background(spec)["color"] == "12ab34"
+    plain = {"background": {"enabled": True, "style": "ocean"}}
+    assert resolve_background(plain) is plain["background"]  # unchanged: old hashes hold
+    assert resolve_background({"background": {"enabled": True, "style": "brand"}})["color"] == "0b0f1a"
+
+
+def test_indigo_and_sunset_match_the_editor():
+    from worker.pipeline.render import BG_PRESETS
+
+    assert BG_PRESETS["indigo"] == ("1E8F8E", "16283C")
+    assert BG_PRESETS["sunset"] == ("f97316", "16283C")
+
+
+def _brand_spec(color: str = "#ff00ff", **brand) -> dict:
+    return {"background": {"enabled": True, "style": "brand"},
+            "brand": {"name": "Acme", "bg_color": color, **brand}}
+
+
+@needs_ffmpeg
+def test_brand_background_is_the_brand_colour_in_the_video():
+    db = SessionLocal()
+    try:
+        vp = _render_project(db, 1920, 1200, **_brand_spec())
+        _, f = _render(db, vp)
+        assert _is(f[20, 960][None, :], (255, 0, 255)).all()  # BGR magenta margin
+    finally:
+        db.close()
+
+
+@needs_ffmpeg
+def test_changing_the_brand_colour_rerenders_and_other_edits_do_not():
+    db = SessionLocal()
+    try:
+        vp = _render_project(db, 1280, 720, **_brand_spec("#ff00ff"))
+        first, _ = _render(db, vp)
+        assert first["segments_rendered"] == 1
+        vp.edit_spec_json = {**vp.edit_spec_json, "brand": {**vp.edit_spec_json["brand"], "name": "Renamed"}}
+        db.commit()
+        same, _ = _render(db, vp)
+        assert same["segments_rendered"] == 0  # the name doesn't change a frame
+        vp.edit_spec_json = {**vp.edit_spec_json, "brand": {**vp.edit_spec_json["brand"], "bg_color": "#00ff00"}}
+        db.commit()
+        again, f = _render(db, vp)
+        assert again["segments_rendered"] == 1
+        assert _is(f[10, 640][None, :], (0, 255, 0)).all()
+    finally:
+        db.close()
+
+
+@needs_ffmpeg
+def test_uploaded_brand_logo_is_placed_on_scenes():
+    db = SessionLocal()
+    try:
+        vp = _render_project(db, 1920, 1080)
+        key = f"packages/p_{vp.id}/logo.png"
+        path = store.local_path(key)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        assert cv2.imwrite(str(path), np.full((100, 300, 3), (255, 255, 0), np.uint8))  # BGR cyan
+        vp.edit_spec_json = {**vp.edit_spec_json,
+                             "brand": {"name": "Acme", "logo_key": key, "logo_position": "Top Left"}}
+        db.commit()
+        _, f = _render(db, vp)
+        assert _is(f[28 + 60, 28 + 30][None, :], (255, 255, 0)).all()  # 120 px tall at 28 px in
+    finally:
+        db.close()
+
+
+def test_logo_size_is_clamped_and_margin_follows_the_frame():
+    from worker.pipeline.render import LOGO_SIZE_DEFAULT, _logo_box, logo_size_pct
+
+    assert logo_size_pct(None) == LOGO_SIZE_DEFAULT
+    assert logo_size_pct({"logo_size": 6}) == 6
+    assert logo_size_pct({"logo_size": 500}) == 30 and logo_size_pct({"logo_size": 0.1}) == 3
+    assert logo_size_pct({"logo_size": "big"}) == LOGO_SIZE_DEFAULT
+    assert _logo_box(1080, LOGO_SIZE_DEFAULT) == (120, 28)  # unchanged default
+    assert _logo_box(1052, LOGO_SIZE_DEFAULT) == (116, 27)
+    assert _logo_box(720, 5) == (36, 19)
+
+
+@needs_ffmpeg
+def test_brand_logo_size_and_corner_follow_the_spec():
+    db = SessionLocal()
+    try:
+        vp = _render_project(db, 1920, 1080)
+        key = f"packages/p_{vp.id}/logo.png"
+        path = store.local_path(key)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        assert cv2.imwrite(str(path), np.full((100, 300, 3), (255, 255, 0), np.uint8))
+        brand = {"name": "Acme", "logo_key": key, "logo_position": "Bottom Right"}
+        vp.edit_spec_json = {**vp.edit_spec_json, "brand": brand}
+        db.commit()
+        _render(db, vp)
+        # half the default height (60 px), bottom-right, 28 px in
+        vp.edit_spec_json = {**vp.edit_spec_json, "brand": {**brand, "logo_size": 50 / 9}}
+        db.commit()
+        stats, f = _render(db, vp)
+        assert stats["segments_rendered"] == 1  # the size is part of the clip
+        assert _is(f[1080 - 28 - 30, 1920 - 28 - 90][None, :], (255, 255, 0)).all()  # inside
+        assert not _is(f[1080 - 28 - 75, 1920 - 28 - 90][None, :], (255, 255, 0)).all()  # was logo at 120 px
+    finally:
+        db.close()
+
+
+def test_dragged_logo_position_is_read_and_clamped():
+    from worker.pipeline.render import logo_xy
+
+    assert logo_xy(None) is None and logo_xy({"logo_x": 0.5}) is None
+    assert logo_xy({"logo_x": "a", "logo_y": 0.2}) is None
+    assert logo_xy({"logo_x": 0.25, "logo_y": 0.5}) == (0.25, 0.5)
+    assert logo_xy({"logo_x": -1, "logo_y": 3}) == (0.0, 1.0)
+
+
+@needs_ffmpeg
+def test_dragged_logo_lands_where_it_was_dropped_and_stays_in_frame():
+    db = SessionLocal()
+    try:
+        vp = _render_project(db, 1920, 1080)
+        key = f"packages/p_{vp.id}/logo.png"
+        path = store.local_path(key)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        assert cv2.imwrite(str(path), np.full((100, 300, 3), (255, 255, 0), np.uint8))  # 360x120 placed
+        brand = {"name": "Acme", "logo_key": key, "logo_x": 0.5, "logo_y": 0.5}
+        vp.edit_spec_json = {**vp.edit_spec_json, "brand": brand}
+        db.commit()
+        _, f = _render(db, vp)
+        assert _is(f[540 + 60, 960 + 180][None, :], (255, 255, 0)).all()  # top-left at the middle
+        assert not _is(f[540 - 10, 960 + 180][None, :], (255, 255, 0)).all()
+        # dropped past the corner: pushed back inside, flush with the bottom-right
+        vp.edit_spec_json = {**vp.edit_spec_json, "brand": {**brand, "logo_x": 1, "logo_y": 1}}
+        db.commit()
+        stats, f = _render(db, vp)
+        assert stats["segments_rendered"] == 1
+        assert _is(f[1080 - 5, 1920 - 5][None, :], (255, 255, 0)).all()
+    finally:
+        db.close()
+
+
+def test_svg_aspect_comes_from_the_viewbox_or_size():
+    from worker.pipeline.render import _svg_aspect
+
+    assert round(_svg_aspect('<svg viewBox="0 0 871.21 197.94">'), 2) == 4.40
+    assert _svg_aspect('<svg width="300px" height="100px">') == 3
+    assert _svg_aspect("<svg>") == 1.0
+    assert _svg_aspect('<svg viewBox="0 0 10 0">') == 1.0
+
+
+def _has_librsvg() -> bool:
+    out = subprocess.run(["ffmpeg", "-hide_banner", "-decoders"], capture_output=True, text=True).stdout
+    return "librsvg" in out
+
+
+@needs_ffmpeg
+def test_svg_brand_logo_is_converted_and_placed():
+    if not _has_librsvg():
+        pytest.skip("this ffmpeg has no librsvg; an SVG logo is skipped there")
+    db = SessionLocal()
+    try:
+        vp = _render_project(db, 1920, 1080)
+        key = f"packages/p_{vp.id}/logo.svg"
+        path = store.local_path(key)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # viewBox only, no width/height — how logos usually come; 3:1 cyan bar
+        path.write_text('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 100">'
+                        '<rect width="300" height="100" fill="#00ffff"/></svg>')
+        vp.edit_spec_json = {**vp.edit_spec_json,
+                             "brand": {"name": "Acme", "logo_key": key, "logo_position": "Top Left"}}
+        db.commit()
+        _, f = _render(db, vp)
+        assert _is(f[28 + 60, 28 + 300][None, :], (255, 255, 0)).all()  # 360x120, not squashed
+        again, _ = _render(db, vp)
+        assert again["segments_rendered"] == 0  # the converted PNG is reused
+    finally:
+        db.close()
+
+
+@needs_ffmpeg
+def test_unreadable_brand_logo_is_skipped_not_fatal():
+    db = SessionLocal()
+    try:
+        vp = _render_project(db, 1280, 720)
+        key = f"packages/p_{vp.id}/logo.svg"
+        path = store.local_path(key)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("this is not an image")
+        vp.edit_spec_json = {**vp.edit_spec_json, "brand": {"name": "Acme", "logo_key": key}}
+        db.commit()
+        stats, _ = _render(db, vp)
+        assert stats["segments_rendered"] == 1  # the video is still made
+    finally:
+        db.close()

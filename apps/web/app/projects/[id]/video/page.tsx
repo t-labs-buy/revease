@@ -12,6 +12,8 @@ import {
   fetchPreviewTimeline,
   getRender,
   stopRender,
+  listPackages,
+  type BrandPackage,
   listVoices,
   type Voice,
   getSessionDetail,
@@ -63,6 +65,7 @@ import { ProjectAccess } from "@/components/ProjectAccess";
 import { ShareButton } from "@/components/ShareButton";
 import { useHideTopBar } from "@/components/TopBar";
 import { previewFrame } from "@/lib/previewFrame";
+import { applyBrand, removeBrand } from "@/lib/brand";
 import { PreviewOverlay } from "@/components/PreviewOverlay";
 import { ApplyScriptModal } from "@/components/ApplyScriptModal";
 import { GenerateScriptModal } from "@/components/GenerateScriptModal";
@@ -1696,8 +1699,10 @@ export default function VideoEditor({
   // Backdrop behind the recording (inset), mirrored by the renderer.
   const bgOn = !!spec.background?.enabled;
   const bgCss =
-    BG_PRESETS.find((p) => p.id === spec.background?.style)?.css ??
-    BG_PRESETS[0].css;
+    spec.background?.style === "brand"
+      ? spec.brand?.bg_color ?? BG_PRESETS[0].css // the brand's flat colour, as rendered
+      : BG_PRESETS.find((p) => p.id === spec.background?.style)?.css ?? BG_PRESETS[0].css;
+  const brandLogo = spec.brand?.logo_key ? mediaUrl(spec.brand.logo_key) : spec.brand?.logo_url || null;
   // Crop reframe: actually show the cropped region filling the frame (the render
   // does the same), not just a dimmed outline. Multi-range crops — the playhead
   // picks which region is in effect (legacy single crop folded in).
@@ -2878,6 +2883,20 @@ export default function VideoEditor({
                     </div>
                     {/* Media-tab overlays sit over the WHOLE output frame (backdrop
                         included), exactly where the renderer composites them */}
+                    {brandLogo && spec.brand && (
+                      // the brand watermark, placed as the renderer places it on scenes;
+                      // draggable while the Background tab is open
+                      <BrandLogo
+                        src={brandLogo}
+                        brand={spec.brand}
+                        frameW={frameOuter ? frameOuter.w : frameSize.w}
+                        frameH={frameOuter ? frameOuter.h : frameSize.h}
+                        editing={tab === "Background"}
+                        onMove={(logo_x, logo_y) =>
+                          patchSpec({ brand: { ...spec.brand, logo_x, logo_y } })
+                        }
+                      />
+                    )}
                     <MediaOverlayLayer
                       spec={spec}
                       setSpec={setSpec}
@@ -3760,6 +3779,222 @@ function ZoomPanel({
   }
 }
 
+const LOGO_SIZE_DEFAULT = 100 / 9; // render.LOGO_SIZE_DEFAULT
+const LOGO_SIZE_MIN = 3; // render.LOGO_SIZE_RANGE
+const LOGO_SIZE_MAX = 30;
+
+/** Logo height as % of the frame, clamped like render.logo_size_pct. */
+function logoSizePct(size?: number): number {
+  const s = typeof size === "number" && size > 0 ? size : LOGO_SIZE_DEFAULT;
+  return Math.min(Math.max(s, LOGO_SIZE_MIN), LOGO_SIZE_MAX);
+}
+
+/** Where the brand logo sits in the preview, mirroring render._overlay_xy / _logo_box. */
+function brandLogoStyle(position: string | undefined, size: number | undefined, frameH: number): React.CSSProperties {
+  const p = (position || "Top Right").toLowerCase();
+  // 28 px of a 1080 p frame on every side, as the render does. In pixels, because a
+  // CSS % on left/right is of the width, which made the side gap ~1.8x too wide.
+  const m = `${(frameH * 28) / 1080}px`;
+  const style: React.CSSProperties = { height: `${logoSizePct(size)}%`, width: "auto" };
+  if (p.includes("bottom")) style.bottom = m;
+  else style.top = m;
+  if (p.includes("center")) {
+    style.left = "50%";
+    style.transform = "translateX(-50%)";
+  } else if (p.includes("right")) style.right = m;
+  else style.left = m;
+  return style;
+}
+
+/** The brand logo on the preview. With logo_x/logo_y set (a drag) it sits at that
+ *  spot — top-left as 0..1 of the frame, pushed back inside like render._logo_overlay_at —
+ *  else at the named corner. Dragging saves the spot once, on release. */
+function BrandLogo({
+  src,
+  brand,
+  frameW,
+  frameH,
+  editing,
+  onMove,
+}: {
+  src: string;
+  brand: NonNullable<EditSpec["brand"]>;
+  frameW: number;
+  frameH: number;
+  editing: boolean;
+  onMove: (x: number, y: number) => void;
+}) {
+  const [ratio, setRatio] = useState(0); // natural width / height, once loaded
+  const [drag, setDrag] = useState<{ x: number; y: number } | null>(null); // px while dragging
+  const start = useRef<{ px: number; py: number; x: number; y: number } | null>(null);
+  const h = (frameH * logoSizePct(brand.logo_size)) / 100;
+  const w = h * ratio;
+  const clamp = (x: number, y: number) => ({
+    x: Math.min(Math.max(x, 0), Math.max(frameW - w, 0)),
+    y: Math.min(Math.max(y, 0), Math.max(frameH - h, 0)),
+  });
+  const placed =
+    typeof brand.logo_x === "number" && typeof brand.logo_y === "number"
+      ? clamp(brand.logo_x * frameW, brand.logo_y * frameH)
+      : null;
+  const at = drag ?? placed;
+  const style: React.CSSProperties = at
+    ? { left: at.x, top: at.y, height: h, width: "auto" }
+    : brandLogoStyle(brand.logo_position, brand.logo_size, frameH);
+  return (
+    // eslint-disable-next-line @next/next/no-img-element
+    <img
+      src={src}
+      alt=""
+      draggable={false}
+      title={editing ? "Drag to place the logo" : undefined}
+      onLoad={(e) => {
+        const i = e.currentTarget;
+        if (i.naturalHeight) setRatio(i.naturalWidth / i.naturalHeight);
+      }}
+      onPointerDown={(e) => {
+        if (!editing) return;
+        e.preventDefault();
+        e.currentTarget.setPointerCapture(e.pointerId);
+        const i = e.currentTarget;
+        // start from where it is drawn now (a corner or an earlier drag)
+        start.current = { px: e.clientX, py: e.clientY, x: i.offsetLeft, y: i.offsetTop };
+        setDrag({ x: i.offsetLeft, y: i.offsetTop });
+      }}
+      onPointerMove={(e) => {
+        const s = start.current;
+        if (!s) return;
+        setDrag(clamp(s.x + e.clientX - s.px, s.y + e.clientY - s.py));
+      }}
+      onPointerUp={() => {
+        const s = start.current;
+        start.current = null;
+        if (s && drag && frameW > 0 && frameH > 0) {
+          const r = (v: number) => Math.round(v * 10000) / 10000;
+          onMove(r(drag.x / frameW), r(drag.y / frameH));
+        }
+        setDrag(null);
+      }}
+      className={`absolute z-10 select-none ${editing
+        ? "cursor-move rounded outline-dashed outline-1 outline-white/60 hover:outline-[#1E8F8E]"
+        : "pointer-events-none"
+        }`}
+      style={style}
+    />
+  );
+}
+
+function BrandSection({
+  spec,
+  patchSpec,
+}: {
+  spec: EditSpec;
+  patchSpec: (p: Partial<EditSpec>) => void;
+}) {
+  const [packages, setPackages] = useState<BrandPackage[] | null>(null);
+  const [pick, setPick] = useState("");
+  useEffect(() => {
+    listPackages()
+      .then((p) => {
+        setPackages(p);
+        setPick((cur) => cur || spec.brand?.package_id || p[0]?.id || "");
+      })
+      .catch(() => setPackages([]));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const chosen = packages?.find((p) => p.id === pick);
+  const apply = () => {
+    if (!chosen) return;
+    const next = applyBrand(spec, chosen);
+    patchSpec({ brand: next.brand, background: next.background, inserts: next.inserts, voice: next.voice });
+  };
+  const remove = () => {
+    const next = removeBrand(spec);
+    patchSpec({ brand: undefined, background: next.background, inserts: next.inserts });
+  };
+  return (
+    <div className="space-y-2 border-b border-[var(--border)] pb-4">
+      <div className="text-sm font-semibold text-[var(--text)]">Brand</div>
+      {spec.brand ? (
+        <p className="text-xs text-[var(--text-2)]">
+          Using <b>{spec.brand.name || "a brand"}</b>. Editing that package later won&apos;t change this
+          video until you apply it again.
+        </p>
+      ) : (
+        <p className="text-xs text-[var(--text-3)]">
+          Apply a brand package: its logo on every scene, its colours on title cards and the background,
+          its intro and outro, and its voice.
+        </p>
+      )}
+      {packages === null ? (
+        <p className="text-xs text-[var(--text-3)]">Loading brand packages…</p>
+      ) : packages.length === 0 ? (
+        <p className="text-xs text-[var(--text-3)]">
+          No brand packages yet. Create one under <b>Brand Packages</b> in the left menu.
+        </p>
+      ) : (
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            value={pick}
+            onChange={(e) => setPick(e.target.value)}
+            aria-label="Brand package"
+            className="input h-8 min-w-0 flex-1 text-xs"
+          >
+            {packages.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+          </select>
+          <button onClick={apply} disabled={!chosen} className="btn btn-secondary btn-sm">
+            {spec.brand ? "Apply again" : "Apply"}
+          </button>
+          {spec.brand && (
+            <button onClick={remove} className="btn btn-ghost btn-sm">
+              Remove
+            </button>
+          )}
+        </div>
+      )}
+      {spec.brand && (spec.brand.logo_key || spec.brand.logo_url) && (
+        <div className="space-y-2 pt-1">
+          <div className="flex items-center justify-between text-xs font-medium text-[var(--text-2)]">
+            <span>Logo position</span>
+            {typeof spec.brand.logo_x === "number" && (
+              <button
+                onClick={() => patchSpec({ brand: { ...spec.brand, logo_x: undefined, logo_y: undefined } })}
+                className="text-[11px] font-normal text-[var(--text-3)] hover:text-[var(--text)]"
+              >
+                Reset
+              </button>
+            )}
+          </div>
+          <p className="text-[11px] text-[var(--text-3)]">Drag the logo on the preview to place it.</p>
+          <div className="flex items-center justify-between text-xs font-medium text-[var(--text-2)]">
+            <span>Logo size</span>
+            <button
+              onClick={() => patchSpec({ brand: { ...spec.brand, logo_size: undefined } })}
+              className="text-[11px] font-normal text-[var(--text-3)] hover:text-[var(--text)]"
+            >
+              Reset
+            </button>
+          </div>
+          <input
+            type="range"
+            min={LOGO_SIZE_MIN}
+            max={LOGO_SIZE_MAX}
+            step={0.5}
+            value={logoSizePct(spec.brand.logo_size)}
+            onChange={(e) => patchSpec({ brand: { ...spec.brand, logo_size: Number(e.target.value) } })}
+            aria-label="Logo size"
+            className="w-full accent-[#1E8F8E]"
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
 function BackgroundPanel({
   spec,
   patchSpec,
@@ -3777,6 +4012,7 @@ function BackgroundPanel({
     });
   return (
     <div className="space-y-4">
+      <BrandSection spec={spec} patchSpec={patchSpec} />
       <p className="text-xs text-[var(--text-3)]">
         Put the recording on a colored backdrop — it renders inset with padding
         instead of full-bleed on black. Applies to the preview and the generated
@@ -3785,6 +4021,7 @@ function BackgroundPanel({
       <div className="grid grid-cols-2 gap-2">
         {[
           { id: "none", label: "None — full bleed", css: "#0b0f1a" },
+          ...(spec.brand ? [{ id: "brand", label: `Brand: ${spec.brand.name || "colour"}`, css: spec.brand.bg_color ?? "#0b0b12" }] : []),
           ...BG_PRESETS,
         ].map((p) => (
           <button

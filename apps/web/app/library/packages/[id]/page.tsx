@@ -13,6 +13,7 @@ import {
   type BrandPackage,
 } from "@/lib/api";
 import { Spinner } from "@/components/ui";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
 
 const FONTS = ["Geist", "Inter", "Arial", "Georgia"];
 const LOGO_POS = ["Top Left", "Top Center", "Top Right", "Bottom Left", "Bottom Right"];
@@ -75,7 +76,8 @@ export default function PackageEditor({ params }: { params: Promise<{ id: string
   const [f, setF] = useState<Form | null>(null);
   const [tab, setTab] = useState<Tab>("Intro / Outro");
   const [saving, setSaving] = useState(false);
-  const [saved, setSaved] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null); // upload/preview in progress
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -148,11 +150,9 @@ export default function PackageEditor({ params }: { params: Promise<{ id: string
         voice_id: f.voice_id,
         voice_speed: f.voice_speed,
       };
-      const p = await updatePackage(id, f.name, settings);
-      setPkg(p);
-      // the button otherwise flips back to "Save" with no sign anything happened
-      setSaved(true);
-      window.setTimeout(() => setSaved(false), 2000);
+      await updatePackage(id, f.name, settings);
+      // back to the list; a failed save throws first and keeps the user here
+      router.push("/library/packages");
     } catch (e) {
       setError(String(e));
     } finally {
@@ -177,13 +177,13 @@ export default function PackageEditor({ params }: { params: Promise<{ id: string
         />
         <div className="ml-auto flex items-center gap-2">
           <button
-            onClick={() => deletePackage(id).then(() => router.push("/library/packages"))}
+            onClick={() => setConfirmDelete(true)}
             className="btn btn-sm border border-red-500/40 text-red-500 hover:bg-red-500/10"
           >
             🗑 Delete
           </button>
           <button onClick={save} disabled={saving} className="btn btn-primary">
-            {saving ? "Saving…" : saved ? "Saved ✓" : "Save"}
+            {saving ? "Saving…" : "Save"}
           </button>
         </div>
       </div>
@@ -389,6 +389,25 @@ export default function PackageEditor({ params }: { params: Promise<{ id: string
           </p>
         </div>
       </div>
+      {confirmDelete && (
+        <ConfirmDialog
+          title={`Delete "${f.name}"?`}
+          message="This can't be undone. Videos that already use this brand keep it."
+          busy={deleting}
+          onCancel={() => setConfirmDelete(false)}
+          onConfirm={async () => {
+            setDeleting(true);
+            try {
+              await deletePackage(id);
+              router.push("/library/packages");
+            } catch (e) {
+              setError(String(e));
+              setDeleting(false);
+              setConfirmDelete(false);
+            }
+          }}
+        />
+      )}
     </main>
   );
 }
