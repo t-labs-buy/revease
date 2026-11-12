@@ -2,10 +2,16 @@
 
 The live deployment. Host `13.204.129.141` (`ssh ivolve_cloud`), deploy root
 `~/apps/revease`. **URL: http://13.204.129.141:8020** (see "Why one port" for who
-can reach it). Running **v8** (rebuilt 2026-10-14 from `feature/usage-tracking`; first v8 2026-09-28;
-v3 since 2026-09-24): object storage (MinIO), Postgres, separate media/light workers, live
-progress, AI documentation, Usage Tracker spans. The first v8 images are kept on the host as
-`*-v8-prev` (`TAG=v8-prev docker compose up -d` to roll back; local tags, not in the registry).
+can reach it). Running **v9** (2026-11-12, `deploy/ivolve-cloud` = PR #11 + Usage Tracker; v8
+2026-09-28/2026-10-14; v3 since 2026-09-24): object storage (MinIO), Postgres, separate
+media/light workers, live progress, AI documentation, Usage Tracker spans, in-app feedback,
+project rename. Roll back with `TAG=v8 docker compose up -d` (`.env.bak-v8` is the pre-v9 `.env`,
+`pre-v9-db.pgdump` the pre-v9 database; v9 only adds `feedback` and `projects.name_locked`).
+
+**`./build.sh` cannot source this `.env`**: the `OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer …`
+line has a space, so bash runs the key as a command and the build stops. Until that is fixed, run
+`python3 src/shift.py --service all --tag vN --repo reg.ivolve.cloud/ivolve/revease --api-base /api`
+under `nohup` (`REGISTRY` = `IMAGE_NS`, so no retagging is needed).
 
 This directory is the source of truth for everything except `.env` (secrets) and
 `src/` (the rsynced source). The deploy root mirrors it:
@@ -222,6 +228,9 @@ docker compose up -d --remove-orphans && docker exec revease-edge nginx -s reloa
 
 ## Verified
 
+- **2026-11-12 (v9)**: healthz, web on :8020 and https://revease.ivolve.cloud 200; schema
+  migrated additively (`projects.name_locked`, `feedback`); both workers ready, beat running;
+  LLM provider OpenRouter; OTLP endpoint set in api.
 - **2026-10-14 (v8 rebuild)**: narration from the whole recording, merge scenes and the export
   changes (PRs #6–#8) plus Usage Tracker. Health and web through the edge; api, worker and
   worker-light all build the usage provider against `https://usagetracker.ivolve.cloud`; the
