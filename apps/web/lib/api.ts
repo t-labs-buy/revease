@@ -1334,6 +1334,12 @@ export interface MediaInsert {
   name?: string;
   nobg?: boolean;
   title?: string;
+  // title cards: a design (lib/titleCard); unset = the original plain card
+  template?: "classic" | "split" | "bold";
+  subtitle?: string;
+  label?: string; // split panel: the text on the coloured block, e.g. "Part 2"
+  bg_color?: string; // the card's own background colour; unset = the design's
+  block_color?: string; // split panel: the left block's colour; unset = the brand's main colour
   position: InsertPosition;
   duration_ms: number; // images / title cards; videos derive from trim + media length
   media_ms?: number; // full clip length (videos), for the estimate and trim bounds

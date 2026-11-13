@@ -42,6 +42,7 @@ import { ModalShell } from "@/components/EditModals";
 import { IconTrash, IconUpload } from "@/components/icons";
 import { assetKey, assetThumb, useLibrary } from "@/components/media/useLibrary";
 import { MUSIC_AUDITION_EVENT } from "@/components/media/MediaOverlayLayer";
+import { TitleCardPreview } from "@/components/media/TitleCardPreview";
 
 type Filter = "all" | "image" | "video" | "audio";
 
@@ -194,7 +195,8 @@ export function MediaPanel({
   function addTitleCard() {
     setInserts([
       ...inserts,
-      { id: uid(), type: "title", title: spec.title || "Title", position: "start", duration_ms: 2000 },
+      // new cards start designed; saved cards without a template stay plain
+      { id: uid(), type: "title", template: "classic", title: spec.title || "Title", position: "start", duration_ms: 3000 },
     ]);
   }
 
@@ -332,6 +334,7 @@ export function MediaPanel({
                 asset={it.asset_id ? byId.get(it.asset_id) : undefined}
                 onPatch={(p) => patchInsert(it.id, p)}
                 onRemove={() => setInserts(inserts.filter((x) => x.id !== it.id))}
+                spec={spec}
               />
             ))}
           </ul>
@@ -510,18 +513,65 @@ export const CHECKER =
 
 /* ------------------------------------------------------------------ */
 
+/** A colour picker line for a title card; unset shows the design's own colour. */
+function ColorRow({
+  label,
+  value,
+  fallback,
+  onChange,
+  row,
+  lbl,
+}: {
+  label: string;
+  value?: string;
+  fallback: string;
+  onChange: (c: string | undefined) => void;
+  row: string;
+  lbl: string;
+}) {
+  return (
+    <div className={row}>
+      <span className={lbl}>{label}</span>
+      <span className="flex items-center gap-2">
+        <input
+          type="color"
+          value={`#${(value || fallback).replace("#", "")}`}
+          onChange={(e) => onChange(e.target.value)}
+          aria-label={label}
+          className="h-8 w-12 cursor-pointer rounded border border-[var(--border)] bg-transparent p-0.5"
+        />
+        <span className="text-xs text-[var(--text-3)]">{value ? value.toUpperCase() : "Design's own"}</span>
+        {value && (
+          <button onClick={() => onChange(undefined)} className="text-xs text-[var(--text-3)] hover:text-[var(--text)]">
+            Reset
+          </button>
+        )}
+      </span>
+    </div>
+  );
+}
+
+const TEMPLATE_CHOICES:{ id: MediaInsert["template"] | ""; label: string }[] = [
+  { id: "classic", label: "Classic: centred, on the brand colours" },
+  { id: "split", label: "Split panel: coloured block on the left" },
+  { id: "bold", label: "Bold minimal: big heading, light background" },
+  { id: "", label: "Plain: one line, the original card" },
+];
+
 function InsertRow({
   it,
   segments,
   asset,
   onPatch,
   onRemove,
+  spec,
 }: {
   it: MediaInsert;
   segments: EditSegment[];
   asset?: LibraryAsset;
   onPatch: (p: Partial<MediaInsert>) => void;
   onRemove: () => void;
+  spec: EditSpec;
 }) {
   const mediaMs = it.media_ms ?? asset?.duration_ms ?? undefined;
   const icon = it.type === "title" ? "T" : it.type === "video" ? "▶" : "▣";
@@ -568,6 +618,75 @@ function InsertRow({
       </div>
 
       <div className="mt-3.5 space-y-2.5 border-t border-[var(--border)] pt-3">
+        {it.type === "title" && (
+          <>
+            <div className={row}>
+              <span className={lbl}>Design</span>
+              <select
+                value={it.template ?? ""}
+                onChange={(e) => onPatch({ template: (e.target.value || undefined) as MediaInsert["template"] })}
+                aria-label="Title card design"
+                className="input h-8 min-w-0 text-xs"
+              >
+                {TEMPLATE_CHOICES.map((c) => (
+                  <option key={c.id || "plain"} value={c.id ?? ""}>
+                    {c.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            {it.template && (
+              <div className={row}>
+                <span className={lbl}>Subtitle</span>
+                <input
+                  value={it.subtitle ?? ""}
+                  onChange={(e) => onPatch({ subtitle: e.target.value })}
+                  placeholder="Optional smaller line"
+                  className="input h-8 min-w-0 text-xs"
+                />
+              </div>
+            )}
+            {it.template && (
+              <ColorRow
+                label={it.template === "split" ? "Background (right)" : "Background"}
+                value={it.bg_color}
+                fallback={it.template === "classic" ? spec.brand?.primary_color || "#1E8F8E" : "#F7F8F6"}
+                onChange={(c) => onPatch({ bg_color: c })}
+                row={row}
+                lbl={lbl}
+              />
+            )}
+            {it.template === "split" && (
+              <ColorRow
+                label="Block colour (left)"
+                value={it.block_color}
+                fallback={spec.brand?.primary_color || "#1E8F8E"}
+                onChange={(c) => onPatch({ block_color: c })}
+                row={row}
+                lbl={lbl}
+              />
+            )}
+            {it.template === "split" && (
+              <div className={row}>
+                <span className={lbl}>Block text</span>
+                <input
+                  value={it.label ?? ""}
+                  onChange={(e) => onPatch({ label: e.target.value })}
+                  placeholder="e.g. Part 2"
+                  className="input h-8 min-w-0 text-xs"
+                />
+              </div>
+            )}
+            {it.template && (
+              <TitleCardPreview
+                item={it}
+                brand={spec.brand}
+                logoSrc={spec.brand?.logo_key ? mediaUrl(spec.brand.logo_key) : spec.brand?.logo_url || null}
+                aspect={spec.aspect}
+              />
+            )}
+          </>
+        )}
         <div className={row}>
           <span className={lbl}>Plays</span>
           <select

@@ -34,6 +34,8 @@ from app.storage import store
 from worker.pipeline.placement import Placed, enable_expr, insert_slots, overlay_box, overlay_windows
 from worker.pipeline.smoothzoom import apply_zoom
 from worker.pipeline.timeline import StepInput, build_timeline
+from worker.pipeline.titlecard import layout as titlecard_layout
+from worker.pipeline.titlecard import template_of
 from worker.pipeline.tts import _probe_duration_ms, _silent_wav, synth_step
 
 log = logging.getLogger("refract.pipeline.render")
@@ -1062,6 +1064,92 @@ def _render_titlecard(text, dur_ms, dims, font, work, tag, brand: dict | None = 
     return clip
 
 
+def _bold_font(font: str) -> str:
+    """The bold face next to the regular one (DejaVuSans.ttf -> DejaVuSans-Bold.ttf,
+    Liberation…-Regular -> …-Bold); the regular face when there is none."""
+    p = Path(font)
+    for cand in (p.with_name(p.stem + "-Bold" + p.suffix),
+                 p.with_name(p.name.replace("-Regular", "-Bold"))):
+        if cand != p and cand.exists():
+            return str(cand)
+    return font
+
+
+def _diagonal_gradient(w: int, h: int, c0: str, c1: str) -> np.ndarray:
+    """A BGR image fading evenly from c0 (top-left) to c1 (bottom-right), like the
+    editor preview's CSS `linear-gradient(to bottom right, c0, c1)`."""
+    t = (np.linspace(0, 1, w)[None, :] + np.linspace(0, 1, h)[:, None]) / 2
+    a = np.array([int(c0[i:i + 2], 16) for i in (4, 2, 0)], float)  # BGR
+    b = np.array([int(c1[i:i + 2], 16) for i in (4, 2, 0)], float)
+    return np.clip(a + (b - a) * t[..., None], 0, 255).astype(np.uint8)
+
+
+def _render_template_card(item: dict, dur_ms: int, dims: tuple[int, int], font: str | None,
+                          work: Path, tag: str, brand: dict | None = None,
+                          logo: Path | None = None) -> Path:
+    """A designed title card (titlecard.layout) as a clip: background, colour blocks,
+    the logo, then each line of text. Without a font (no drawtext) the card still
+    plays, without its words, like the plain card."""
+    w, h = dims
+    dur_s = max(0.5, dur_ms / 1000.0)
+    ratio = None
+    if logo is not None:
+        img = cv2.imread(str(logo), cv2.IMREAD_UNCHANGED)
+        ratio = img.shape[1] / img.shape[0] if img is not None and img.shape[0] else None
+    card = titlecard_layout(item, dims, brand, logo is not None, ratio)
+    chash = _sha("tpl1", card, dur_ms, dims, str(logo), font)
+    clip = work / f"{tag}_{chash}.mp4"
+    if clip.exists():
+        return clip
+    work.mkdir(parents=True, exist_ok=True)
+    bg = card["bg"]
+    if "c0" in bg:
+        # drawn here, not with lavfi `gradients`: that source rotates over time and
+        # doesn't spread evenly, so the card came out one flat colour
+        still = work / f"{tag}_{chash}_bg.png"
+        cv2.imwrite(str(still), _diagonal_gradient(w, h, bg["c0"], bg["c1"]))
+        src_in = ["-loop", "1", "-framerate", str(FPS), "-i", str(still)]
+    else:
+        src_in = ["-f", "lavfi", "-i", f"color=c=0x{bg['color']}:s={w}x{h}"]
+    inputs = [*src_in, "-f", "lavfi", "-i", f"anullsrc=r={AUDIO_RATE}:cl=mono"]
+    steps = [f"[0:v]scale={w}:{h},format=yuv420p" + "".join(
+        f",drawbox=x={r['x']}:y={r['y']}:w={r['w']}:h={r['h']}:color=0x{r['color']}"
+        f"{'@%.2f' % r['alpha'] if r.get('alpha', 1) < 1 else ''}:t=fill"
+        for r in card["rects"]) + "[bg]"]
+    last = "bg"
+    if logo is not None and card["logo"]:
+        lg = card["logo"]
+        x = {"left": f"{lg['x']}", "center": f"{lg['x']}-w/2", "right": f"{lg['x']}-w"}[lg["anchor"]]
+        inputs += ["-i", str(logo)]  # index 2
+        steps.append(f"[2:v]scale=-1:{lg['h']}[lg]")
+        steps.append(f"[{last}][lg]overlay=x={x}:y={lg['y']}[bl]")
+        last = "bl"
+    draws = []
+    if font:
+        bold = _bold_font(font)
+        for i, t in enumerate(card["texts"]):
+            tf = work / f"{tag}_{chash}_{i}.txt"
+            tf.write_text(t["text"])
+            x = f"{t['x']}-text_w/2" if t["align"] == "center" else f"{t['x']}"
+            alpha = f"@{t['alpha']:.2f}" if t["alpha"] < 1 else ""
+            # expansion=none: a % in a title is text, not a drawtext expression
+            draws.append(f"drawtext=fontfile={bold if t['bold'] else font}:textfile={tf}:expansion=none"
+                         f":fontcolor=0x{t['color']}{alpha}:fontsize={t['size']}:x={x}:y={t['y']}")
+    tail = ",".join([*draws, "format=yuv420p", f"fps={FPS}", "setsar=1"])
+    steps.append(f"[{last}]{tail}[v]")
+    ok = _run([
+        "ffmpeg", "-y", *inputs,
+        "-filter_complex", ";".join(steps), "-map", "[v]", "-map", "1:a",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", CRF, "-pix_fmt", "yuv420p",
+        "-video_track_timescale", str(MP4_TIMESCALE),
+        "-c:a", "aac", "-ar", str(AUDIO_RATE), "-ac", str(AUDIO_CHANNELS),
+        "-t", f"{dur_s:.3f}", str(clip),
+    ])
+    if not ok:
+        raise RuntimeError(f"title card {tag} render failed")
+    return clip
+
+
 def _has_audio(path: Path) -> bool:
     """True when the file carries at least one audio stream."""
     proc = subprocess.run(
@@ -1176,6 +1264,8 @@ def _render_insert(item: dict, dims: tuple[int, int], font: str | None, work: Pa
     tag = f"ins_{_sha(item.get('id'))[:8]}"
     if item.get("type") == "title":
         dur = max(500, int(item.get("duration_ms") or 2000))
+        if template_of(item):
+            return _render_template_card(item, dur, dims, font, work, tag, brand=brand, logo=logo), dur
         return _render_titlecard(str(item.get("title") or ""), dur, dims, font, work, tag,
                                  brand=brand, logo=logo), dur
     try:
