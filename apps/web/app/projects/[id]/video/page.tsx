@@ -65,6 +65,7 @@ import { ProjectAccess } from "@/components/ProjectAccess";
 import { ShareButton } from "@/components/ShareButton";
 import { useHideTopBar } from "@/components/TopBar";
 import { previewFrame } from "@/lib/previewFrame";
+import { BLUR_SIGMA_1080, HALF_MS, transitionLevel } from "@/lib/transitions";
 import { applyBrand, removeBrand } from "@/lib/brand";
 import { PreviewOverlay } from "@/components/PreviewOverlay";
 import { ApplyScriptModal } from "@/components/ApplyScriptModal";
@@ -509,6 +510,21 @@ export default function VideoEditor({
     }
     return segments.length ? { ...previewTimeline, segments } : null;
   }, [previewTimeline, spec]);
+
+  // Transition windows on the preview's clock: the output clock when the AI voice
+  // drives playback (liveTimeline), else the recording's own scene boundaries.
+  const transitionWindows = useMemo<[number, number][]>(() => {
+    if (!spec?.transition) return [];
+    const spans = liveTimeline
+      ? liveTimeline.segments.map((s) => [s.out_start_ms, s.out_end_ms] as const)
+      : spec.segments.filter((s) => !s.skipped).map((s) => [s.source_start_ms, s.source_end_ms] as const);
+    const out: [number, number][] = [];
+    for (let i = 0; i < spans.length - 1; i++) {
+      const d = Math.min(HALF_MS, (spans[i][1] - spans[i][0]) / 2, (spans[i + 1][1] - spans[i + 1][0]) / 2);
+      if (d > 0) out.push([spans[i][1], d]);
+    }
+    return out;
+  }, [spec?.transition, spec?.segments, liveTimeline]);
 
   const voiceKey = spec?.voice.voice_id;
   const voiceSpeed = spec?.voice.speed;
@@ -1115,6 +1131,45 @@ export default function VideoEditor({
   );
   // the whole frame's width — the playback bar matches it
   const frameOuterW = frameOuter ? frameOuter.w : frameSize.w;
+  const frameOuterH = frameOuter ? frameOuter.h : frameSize.h;
+
+  // Paint the transition layer. While playing, every animation frame from the video's
+  // own clock: `cur` only updates ~4x a second (timeupdate), which turned a
+  // half-second fade into one or two jumps. Paused, from `cur` (scrubbing).
+  const transitionRef = useRef<HTMLDivElement | null>(null);
+  const transition = spec?.transition;
+  useEffect(() => {
+    const el = transitionRef.current;
+    if (!el || !transition) return;
+    const levelAt = (srcSec: number) =>
+      transitionLevel(transitionWindows, liveTimeline ? srcToOutMs(srcSec * 1000, liveTimeline) : srcSec * 1000);
+    const paint = (level: number) => {
+      if (transition === "fade") {
+        // linear, like ffmpeg's fade in the generated video
+        el.style.background = "#000";
+        el.style.backdropFilter = "";
+        el.style.opacity = String(level);
+      } else {
+        // eased, like the render's blur steps (transitions.BLUR_STEPS)
+        const k = level * level * (3 - 2 * level);
+        el.style.background = "transparent";
+        el.style.opacity = "1";
+        el.style.backdropFilter = k > 0.01 ? `blur(${(k * BLUR_SIGMA_1080 * frameOuterH) / 1080}px)` : "";
+      }
+    };
+    if (!playing) {
+      paint(levelAt(cur));
+      return;
+    }
+    let raf = 0;
+    const tick = () => {
+      const v = videoRef.current;
+      if (v) paint(levelAt(v.currentTime));
+      raf = requestAnimationFrame(tick);
+    };
+    tick();
+    return () => cancelAnimationFrame(raf);
+  }, [playing, cur, transition, transitionWindows, liveTimeline, frameOuterH]);
 
   const addElement = useCallback(
     (type: EditElement["type"], mediaKey?: string) => {
@@ -2723,6 +2778,12 @@ export default function VideoEditor({
                       height: frameOuter?.h,
                     }}
                   >
+                    {/* the transition near each scene change: black (Fade) or a blur of
+                        everything under it (Blur), kept inside the frame's rounded edges.
+                        Painted every animation frame by an effect, not by React state. */}
+                    {spec.transition && (
+                      <div ref={transitionRef} className="pointer-events-none absolute inset-0 z-30" style={{ opacity: 0 }} />
+                    )}
                     {/* the video box: explicit size (see frameSize) so the overlay's
                         0..1 coordinates map onto the video exactly as the render reads them */}
                     <div
@@ -4046,6 +4107,36 @@ function BackgroundPanel({
             <span className="text-xs font-medium">{p.label}</span>
           </button>
         ))}
+      </div>
+
+      <div className="space-y-2 border-t border-[var(--border)] pt-4">
+        <div className="text-sm font-semibold text-[var(--text)]">Transition between scenes</div>
+        <p className="text-xs text-[var(--text-3)]">
+          Plays at every change of scene, title card or clip. The voice isn&apos;t affected.
+        </p>
+        <div className="grid grid-cols-3 gap-2">
+          {(
+            [
+              { id: undefined, label: "None" },
+              { id: "fade", label: "Fade to black" },
+              { id: "blur", label: "Blur" },
+            ] as const
+          ).map((t) => {
+            const on = (spec.transition ?? undefined) === t.id;
+            return (
+              <button
+                key={t.label}
+                onClick={() => patchSpec({ transition: t.id })}
+                className={`rounded-lg border px-2 py-1.5 text-xs font-medium transition-all ${on
+                  ? "border-[#1E8F8E] ring-2 ring-[#1E8F8E]/40"
+                  : "border-[var(--border)] hover:bg-[var(--hover)]"
+                  }`}
+              >
+                {t.label}
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       <p className="border-t border-[var(--border)] pt-4 text-xs text-[var(--text-3)]">

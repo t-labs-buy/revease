@@ -36,6 +36,7 @@ from worker.pipeline.smoothzoom import apply_zoom
 from worker.pipeline.timeline import StepInput, build_timeline
 from worker.pipeline.titlecard import layout as titlecard_layout
 from worker.pipeline.titlecard import template_of
+from worker.pipeline.transitions import transition_chain, transition_of
 from worker.pipeline.tts import _probe_duration_ms, _silent_wav, synth_step
 
 log = logging.getLogger("refract.pipeline.render")
@@ -1350,13 +1351,19 @@ def _exact_audio(clip: Path, slot_ms: int) -> Path:
 
 
 def _join_cmd(video_list: Path, audio_list: Path, ov_inputs: list[str], ov_graph: str,
-              total_ms: int, out: Path, crf: str = CRF, preset: str = "veryfast") -> list[str]:
+              total_ms: int, out: Path, crf: str = CRF, preset: str = "veryfast",
+              post: str = "") -> list[str]:
     """ffmpeg command for the final join: video from the clip concat (input 0),
     Media-tab overlays composited in the same encode (inputs 1..n, see
     _overlay_graph), and audio from the exact-length PCM concat — appended
-    LAST so the overlay input indices hold."""
+    LAST so the overlay input indices hold. `post` is a filter chain run on the
+    finished picture (the transitions), after the overlays so they fade too."""
     a_idx = 1 + sum(1 for x in ov_inputs if x == "-i")
-    video_map = ["-filter_complex", ov_graph, "-map", "[vout]"] if ov_graph else ["-map", "0:v"]
+    graph = ov_graph
+    if post:
+        graph = (ov_graph.replace("[vout]", "[pre]") + f";[pre]{post}[vout]") if ov_graph \
+            else f"[0:v]{post}[vout]"
+    video_map = ["-filter_complex", graph, "-map", "[vout]"] if graph else ["-map", "0:v"]
     return ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(video_list), *ov_inputs,
             "-f", "concat", "-safe", "0", "-i", str(audio_list),
             *video_map, "-map", f"{a_idx}:a",
@@ -1770,7 +1777,11 @@ def run_render(render_job_id: str) -> dict:
         music = spec.get("music") or {}
         music_src = _music_source(music, work)
         overlays = [o for o in spec.get("overlays") or [] if isinstance(o, dict) and o.get("media_key")]
-        overall = _sha([c.name for c in clips], music, overlays, quality)
+        transition = transition_of(spec)
+        post = transition_chain(transition, slot_ms, dims[1])
+        # only when set: a video without a transition keeps its old name (no re-join)
+        overall = _sha([c.name for c in clips], music, overlays, quality,
+                       *([transition] if transition else []))
         out_key = f"renders/{vp.id}/final_{overall}.mp4"
         out_path = store.local_path(out_key)
         # Unchanged content means the same name as the last finished video, so build
@@ -1779,9 +1790,13 @@ def run_render(render_job_id: str) -> dict:
         part_path = work / f"part_{overall}.mp4"
         ov_inputs, ov_graph = _overlay_graph(overlays, placed, dims)
         ok = _run(_join_cmd(list_file, audio_list, ov_inputs, ov_graph, clock, part_path,
-                            crf=final_crf, preset=final_preset))
+                            crf=final_crf, preset=final_preset, post=post))
         if not ok and ov_graph:
             log.warning("overlay pass failed; exporting without overlays")
+            ok = _run(_join_cmd(list_file, audio_list, [], "", clock, part_path,
+                                crf=final_crf, preset=final_preset, post=post))
+        if not ok and post:
+            log.warning("transition pass failed; exporting without transitions")
             ok = _run(_join_cmd(list_file, audio_list, [], "", clock, part_path,
                                 crf=final_crf, preset=final_preset))
         if not ok:
@@ -1814,6 +1829,7 @@ def run_render(render_job_id: str) -> dict:
             "aspect": spec.get("aspect"),
             "video_shape": "recording" if matches_recording(spec) else spec.get("video_shape"),
             "quality": quality,
+            "transition": transition,
             "dims": list(dims),
         }
         report(0.96, "Saving the video…")

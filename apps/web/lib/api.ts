@@ -1274,6 +1274,8 @@ export interface EditSpec {
   // the final video's frame; missing means "source" (match the recording). The
   // whole picture is kept either way: "16:9" adds space around it, never cuts it.
   video_shape?: "source" | "16:9";
+  // between every pair of clips, for the whole video (worker/pipeline/transitions.py); unset = a straight cut
+  transition?: "fade" | "blur";
   // how the final file is encoded; clips are near-lossless regardless
   export?: { quality: ExportQuality; resolution: ExportResolution };
   intro: IntroOutroCard;
