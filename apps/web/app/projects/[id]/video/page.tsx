@@ -61,20 +61,24 @@ import {
 } from "@/lib/segments";
 import { ProgressBar } from "@/components/ProgressBar";
 import { Spinner } from "@/components/ui";
+import { IconChevronLeft, IconChevronRight } from "@/components/icons";
 import { VoicePanel } from "@/components/VoicePanel";
 import { ProjectAccess } from "@/components/ProjectAccess";
+import { ShareButton } from "@/components/ShareButton";
 import { PreviewOverlay } from "@/components/PreviewOverlay";
 import { ApplyScriptModal } from "@/components/ApplyScriptModal";
 import { GenerateScriptModal } from "@/components/GenerateScriptModal";
 import { MediaPanel } from "@/components/media/MediaPanel";
 import { MediaOverlayLayer, MusicPreview } from "@/components/media/MediaOverlayLayer";
 import { TlMediaTrack } from "@/components/media/TlMediaTrack";
-import { ModalShell, resolveDuration } from "@/components/EditModals";
+import { resolveDuration } from "@/components/EditModals";
 import { EditableTitle } from "@/components/EditableTitle";
 import { Menu } from "@/components/editor/Menu";
 import { SceneInspector } from "@/components/editor/SceneInspector";
 import { SceneList } from "@/components/editor/SceneList";
 import { sceneThumb } from "@/components/editor/scene";
+import { useLeaveGuard } from "@/components/useLeaveGuard";
+import { UnsavedChangesDialog } from "@/components/UnsavedChangesDialog";
 import {
   Filmstrip,
   Waveform,
@@ -110,6 +114,12 @@ type Tab = "Scenes" | "Script" | "Media";
 const SIDE_TABS: Tab[] = ["Scenes", "Script", "Media"];
 type Insp = "Scene" | "Voice" | "Effects" | "Text";
 const INSP_TABS: Insp[] = ["Scene", "Voice", "Effects", "Text"];
+
+// The script panel's dragged width: never so narrow its tabs wrap, never so wide
+// the preview is squeezed out (at least ~40% of the window stays for it).
+const PANEL_W_KEY = "revease:editorPanelW";
+const clampPanelW = (w: number) =>
+  Math.round(Math.max(240, Math.min(w, (typeof window === "undefined" ? 1600 : window.innerWidth) * 0.6)));
 
 // Backdrop presets shared with the renderer (same ids in worker render.py).
 const BG_PRESETS: { id: string; label: string; css: string }[] = [
@@ -410,6 +420,54 @@ export default function VideoEditor({
   const [playing, setPlaying] = useState(false);
   const [selOverlay, setSelOverlay] = useState<string | null>(null);
   const [showRender, setShowRender] = useState(false);
+  // the full-screen generate view: progress, then the finished video (see doRender)
+  const [genView, setGenView] = useState(false);
+  // left script/tools panel; collapsing it gives the preview the full width
+  const [panelOpen, setPanelOpen] = useState(true);
+  useEffect(() => setPanelOpen(true), [tab]);
+  // its dragged width in px (null = the default 35%), remembered per browser
+  const [panelW, setPanelW] = useState<number | null>(null);
+  useEffect(() => {
+    try {
+      const v = Number(localStorage.getItem(PANEL_W_KEY));
+      if (v > 0) setPanelW(clampPanelW(v));
+    } catch {
+      /* storage blocked — keep the default */
+    }
+  }, []);
+  const savePanelW = useCallback((w: number | null) => {
+    setPanelW(w);
+    try {
+      if (w == null) localStorage.removeItem(PANEL_W_KEY);
+      else localStorage.setItem(PANEL_W_KEY, String(Math.round(w)));
+    } catch {
+      /* not remembered — fine */
+    }
+  }, []);
+  const startPanelResize = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      const aside = e.currentTarget.parentElement!;
+      const left = aside.getBoundingClientRect().left;
+      let last = aside.getBoundingClientRect().width;
+      const move = (ev: PointerEvent) => {
+        last = clampPanelW(ev.clientX - left);
+        setPanelW(last);
+      };
+      const up = () => {
+        window.removeEventListener("pointermove", move);
+        window.removeEventListener("pointerup", up);
+        document.body.style.cursor = "";
+        document.body.style.userSelect = "";
+        savePanelW(last);
+      };
+      document.body.style.cursor = "col-resize";
+      document.body.style.userSelect = "none";
+      window.addEventListener("pointermove", move);
+      window.addEventListener("pointerup", up);
+    },
+    [savePanelW],
+  );
   const [voiceUrl, setVoiceUrl] = useState<string | null>(null);
   const [voiceLoading, setVoiceLoading] = useState(false);
   // How long the current voice build has been running, so a long first build
@@ -461,41 +519,8 @@ export default function VideoEditor({
   const aiVoiceActive = !!voiceUrl && wantAiVoice;
   const dirty =
     !!spec && !!savedSpec && JSON.stringify(spec) !== JSON.stringify(savedSpec);
-  const dirtyRef = useRef(false);
-  dirtyRef.current = dirty;
-
-  // Leaving with unsaved edits used to drop them silently. A tab close/reload
-  // gets the browser's own prompt; an in-app link (Back, Document, the
-  // sidebar) is caught here and asks Save & leave / Discard / Cancel. Browser
-  // Back is a popstate Next handles itself and is not caught.
-  const router = useRouter();
-  const [leaveTo, setLeaveTo] = useState<string | null>(null);
-  useEffect(() => {
-    const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (!dirtyRef.current) return;
-      e.preventDefault();
-      e.returnValue = "";
-    };
-    const onClick = (e: MouseEvent) => {
-      if (!dirtyRef.current || e.defaultPrevented || e.button !== 0) return;
-      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return; // new tab/window
-      const a = (e.target as Element | null)?.closest?.("a[href]") as HTMLAnchorElement | null;
-      if (!a || a.target === "_blank" || a.hasAttribute("download")) return;
-      const url = new URL(a.href, window.location.href);
-      if (url.origin !== window.location.origin) return;
-      if (url.pathname === window.location.pathname) return;
-      e.preventDefault();
-      e.stopPropagation();
-      setLeaveTo(url.pathname + url.search + url.hash);
-    };
-    window.addEventListener("beforeunload", onBeforeUnload);
-    document.addEventListener("click", onClick, true);
-    return () => {
-      window.removeEventListener("beforeunload", onBeforeUnload);
-      document.removeEventListener("click", onClick, true);
-    };
-  }, []);
   const [savedAt, setSavedAt] = useState<Date | null>(null);
+  const leaveGuard = useLeaveGuard(dirty);
   // Only the fields the narration audio actually depends on. Visual edits —
   // zoom, crop, elements, captions, background… — must NOT prompt a voice
   // refresh: the voice track never hears them.
@@ -1102,6 +1127,10 @@ export default function VideoEditor({
     const fitW = Math.max(0, Math.min(w, h * videoAspect));
     return { w: Math.floor(fitW), h: Math.floor(fitW / videoAspect) };
   }, [stageSize, videoAspect, spec?.background?.enabled]);
+  // the whole frame's width (video + backdrop padding) — the playback bar matches it
+  const frameOuterW = frameSize.w
+    ? Math.round(frameSize.w + (spec?.background?.enabled ? 2 * 0.026 * stageSize.w : 0))
+    : 0;
 
   const addElement = useCallback(
     (type: EditElement["type"], mediaKey?: string) => {
@@ -1448,6 +1477,7 @@ export default function VideoEditor({
     }
   }
 
+  /** Returns whether the save went through, so "Save and leave" can wait on it. */
   async function save(): Promise<boolean> {
     if (!spec) return false;
     setSaving(true);
@@ -1466,16 +1496,14 @@ export default function VideoEditor({
     }
   }
 
-  async function leave(mode: "save" | "discard") {
-    const to = leaveTo;
-    if (!to) return;
-    if (mode === "save" && !(await save())) {
-      setLeaveTo(null); // the error banner says why; stay on the page
-      return;
-    }
-    dirtyRef.current = false;
-    setLeaveTo(null);
-    router.push(to);
+  async function saveAndLeave() {
+    if (await save()) leaveGuard.leave();
+    else leaveGuard.stay(); // keep the user here so they can see the error banner
+  }
+
+  async function discardAndLeave() {
+    await discard();
+    leaveGuard.leave();
   }
 
   async function discard() {
@@ -1499,7 +1527,8 @@ export default function VideoEditor({
   async function doRender() {
     if (!spec) return;
     setRendering(true);
-    setShowRender(true);
+    setRender(null); // or the generate view would show the previous video until the new job lands
+    setGenView(true);
     try {
       await patchVideo(id, spec);
       const specAtRender = JSON.stringify(spec);
@@ -1533,6 +1562,7 @@ export default function VideoEditor({
     } catch (e) {
       setError(String(e));
       setRendering(false);
+      setGenView(false);
     }
   }
 
@@ -1828,10 +1858,20 @@ export default function VideoEditor({
   return (
     // The editor fills the whole viewport: the shared top bar and the footer
     // both stand aside on this route (lib/chrome.ts, Footer), so the preview
-    // gets that height.
+    // gets that height. While Trim/Crop is open the header folds away too.
     <div className="flex h-[100dvh] flex-col bg-[var(--bg)] text-[var(--text)]">
+      {leaveGuard.pendingHref && (
+        <UnsavedChangesDialog
+          busy={saving}
+          onSave={() => void saveAndLeave()}
+          onDiscard={() => void discardAndLeave()}
+          onStay={leaveGuard.stay}
+        />
+      )}
       {/* header: name + save state · history · output shape · share · export */}
-      <header className="flex h-14 shrink-0 items-center gap-3 border-b border-[var(--border)] bg-[var(--card)] px-3">
+      <header
+        className={`${activeTool ? "hidden" : "flex"} h-14 shrink-0 items-center gap-3 border-b border-[var(--border)] bg-[var(--card)] px-3`}
+      >
         <Link
           href={`/projects/${id}`}
           className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-xl leading-none text-[var(--text-2)] hover:bg-[var(--hover)] hover:text-[var(--text)]"
@@ -1929,10 +1969,10 @@ export default function VideoEditor({
           <Link href={`/projects/${id}/document`} className={toolBtn} title="The step-by-step document for this project">
             Document
           </Link>
-          <ProjectAccess projectId={id} kind="video" />
+          <ProjectAccess projectId={id} kind="video" share={false} />
           {!rendering && !showRender && render?.status === "done" && render.output_key && (
             <button
-              onClick={() => setShowRender(true)}
+              onClick={() => setGenView(true)}
               title="View or download the last generated video"
               className="btn btn-secondary btn-sm"
             >
@@ -2051,29 +2091,96 @@ export default function VideoEditor({
         </p>
       )}
 
-      {leaveTo && (
-        <ModalShell
-          title="Unsaved changes"
-          onClose={() => setLeaveTo(null)}
-          maxWidth="max-w-md"
-          footer={
-            <div className="ml-auto flex gap-2">
-              <button className="btn btn-ghost btn-sm" onClick={() => setLeaveTo(null)}>
-                Cancel
+      {/* The generate screen: full-screen over the editor from the click on. While
+          rendering it shows progress; once done, the video with Download and Share;
+          on error, the error. "Back to editor" is the only way out once it ends.
+          Sits under the feedback popup (z-70), which is asked during this wait. */}
+      {genView && (
+        <div className="fixed inset-0 z-[60] flex flex-col bg-[var(--bg)]">
+          <div className="flex items-center gap-3 border-b border-[var(--border)] px-6 py-3">
+            <h2 className="min-w-0 flex-1 truncate text-[15px] font-semibold text-[var(--text)]">
+              {spec.title || "Video"}
+            </h2>
+            {!rendering && (
+              <button
+                onClick={() => setGenView(false)}
+                className="btn btn-secondary px-4 py-2 text-[15px] font-semibold"
+              >
+                ← Back to editor
               </button>
-              <button className="btn btn-ghost btn-sm text-red-500" onClick={() => void leave("discard")}>
-                Discard &amp; leave
+            )}
+            {rendering && render && ["pending", "running", "cancelling"].includes(render.status) && (
+              <button
+                onClick={() => void stopRender()}
+                disabled={render.status === "cancelling"}
+                title="Stop this export. Scenes already finished are kept for next time."
+                className="btn btn-ghost btn-sm text-red-500"
+              >
+                {render.status === "cancelling" ? "Stopping…" : "✕ Cancel"}
               </button>
-              <button className="btn btn-primary btn-sm" disabled={saving} onClick={() => void leave("save")}>
-                {saving ? "Saving…" : "Save & leave"}
-              </button>
-            </div>
-          }
-        >
-          <p className="text-sm text-[var(--text-2)]">
-            You have edits that aren&apos;t saved yet. Save them before leaving, or they will be lost.
-          </p>
-        </ModalShell>
+            )}
+          </div>
+
+          <div className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-auto p-6">
+            {render?.status === "done" && render.output_key ? (
+              <div className="w-full max-w-5xl">
+                <video
+                  src={mediaUrl(render.output_key)}
+                  controls
+                  className="max-h-[70vh] w-full rounded-2xl bg-black shadow-lg"
+                />
+                <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                  <button
+                    onClick={() => downloadMedia(render.output_key!, `${render.output_key!.split("/").pop()}`)}
+                    className="btn btn-primary btn-sm"
+                  >
+                    ↓ Download
+                  </button>
+                  <div className="relative">
+                    <ShareButton projectId={id} kind="video" />
+                  </div>
+                </div>
+              </div>
+            ) : render?.status === "error" && !rendering ? (
+              <div className="w-full max-w-md text-center">
+                <h3 className="text-lg font-semibold text-[var(--text)]">The video could not be generated</h3>
+                <p className="mt-2 break-words text-sm text-red-500">
+                  {(render.error_json as { message?: string } | null)?.message ?? JSON.stringify(render.error_json)}
+                </p>
+                <button
+                  onClick={() => setGenView(false)}
+                  className="btn btn-secondary mt-5 px-4 py-2 text-[15px] font-semibold"
+                >
+                  ← Back to editor
+                </button>
+              </div>
+            ) : render?.status === "cancelled" && !rendering ? (
+              <p role="status" className="text-lg font-semibold text-[var(--text)]">Export cancelled.</p>
+            ) : (
+              <div role="status" aria-live="polite" className="w-full max-w-md text-center">
+                <Spinner className="mx-auto h-8 w-8 text-[var(--brand)]" />
+                <h3 className="mt-4 text-lg font-semibold text-[var(--text)]">Generating your video…</h3>
+                <p className="mt-1 truncate text-sm text-[var(--text-2)]">
+                  {render?.message || (render?.status === "pending" ? "Waiting for a worker…" : "Starting…")}
+                </p>
+                <div className="mt-5 flex items-center gap-3">
+                  <ProgressBar
+                    value={!render || render.status === "pending" ? null : render.progress ?? null}
+                    className="flex-1"
+                  />
+                  {typeof render?.progress === "number" && (
+                    <span className="w-10 text-right font-mono text-[13px] font-semibold text-[var(--text)]">
+                      {Math.round(render.progress * 100)}%
+                    </span>
+                  )}
+                </div>
+                <p className="mt-4 text-[12px] text-[var(--text-3)]">
+                  Only changed scenes are re-rendered, so this is quicker after small edits.
+                </p>
+              </div>
+            )}
+          </div>
+        </div>
       )}
 
       {showApplyScript && sessionId && (
@@ -2105,13 +2212,37 @@ export default function VideoEditor({
       {/* body: scenes · script · media | preview | inspector */}
       <div className="flex min-h-0 flex-1">
         {/* LEFT — what the video is made of */}
-        <aside className="flex w-[250px] shrink-0 flex-col border-r border-[var(--border)] bg-[var(--card)] xl:w-[264px]">
+        {/* hidden, not unmounted, when collapsed: the open tab keeps its state */}
+        <aside
+          className={`${panelOpen ? "flex" : "hidden"} relative shrink-0 flex-col border-r border-[var(--border)] bg-[var(--card)] ${
+            panelW ? "" : "w-[250px] xl:w-[264px]"
+          }`}
+          style={panelW ? { width: panelW } : undefined}
+        >
+          {/* drag the right edge to resize; double-click resets */}
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize panel"
+            title="Drag to resize · double-click to reset"
+            onPointerDown={startPanelResize}
+            onDoubleClick={() => savePanelW(null)}
+            className="absolute -right-1 top-0 z-20 h-full w-2 cursor-col-resize hover:bg-[#1E8F8E]/30 active:bg-[#1E8F8E]/50"
+          />
           <nav className="flex items-center gap-1 border-b border-[var(--border)] px-2">
             {SIDE_TABS.map((t) => (
               <button key={t} onClick={() => setTab(t)} className={tabCls(tab === t)}>
                 {t}
               </button>
             ))}
+            <button
+              onClick={() => setPanelOpen(false)}
+              title="Hide this panel to make the preview bigger"
+              aria-label="Hide panel"
+              className="btn btn-ghost btn-sm ml-auto h-8 w-8 p-0 text-[var(--text-3)] hover:text-[var(--text)]"
+            >
+              <IconChevronLeft width={16} height={16} />
+            </button>
           </nav>
 
           {tab === "Scenes" ? (
@@ -2510,7 +2641,16 @@ export default function VideoEditor({
         </aside>
 
         {/* RIGHT — preview */}
-        <main className="flex min-w-0 flex-1 flex-col overflow-hidden px-2 pb-1.5 pt-2">
+        <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden px-2 pb-1.5 pt-2">
+          {!panelOpen && (
+            <button
+              onClick={() => setPanelOpen(true)}
+              title="Show the side panel"
+              className="btn btn-secondary btn-sm absolute left-3 top-3 z-20 gap-1 shadow-sm"
+            >
+              <IconChevronRight width={14} height={14} /> {tab}
+            </button>
+          )}
           {showRender && render ? (
             <div className="mx-auto w-full max-w-6xl">
               <div className="mb-2 flex items-center gap-2 text-sm">
@@ -2795,8 +2935,12 @@ export default function VideoEditor({
                 )}
               </div>
 
-              {/* playback controls */}
-              <div className="mx-auto mt-2 flex w-full max-w-5xl items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--card)] px-3 py-1.5">
+              {/* playback controls — as wide as the video frame above, not the column,
+                  so they line up when the preview is height-limited */}
+              <div
+                className="mx-auto mt-2 flex w-full max-w-full items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--card)] px-3 py-1.5"
+                style={source && frameOuterW ? { width: Math.max(frameOuterW, 420) } : undefined}
+              >
                 <button onClick={() => goScene(-1)} className="btn btn-ghost btn-sm px-2" title="Previous scene" aria-label="Previous scene">
                   ⏮
                 </button>
@@ -3020,9 +3164,14 @@ export default function VideoEditor({
         </aside>
       </div>
 
-      {/* timeline toolbar. The grip on this row's top edge resizes the
-          overview timeline below (Trim/Crop views size themselves). */}
-      <div className="relative flex h-11 shrink-0 items-center gap-1 overflow-x-auto border-t border-[var(--border)] bg-[var(--card)] px-3">
+      {/* timeline toolbar. The grip on this row's top edge resizes the overview
+          timeline below. Hidden while Trim or Crop is open, to give the editor
+          the room; their own Done button brings it back. */}
+      <div
+        className={`relative h-11 shrink-0 items-center gap-1 overflow-x-auto border-t border-[var(--border)] bg-[var(--card)] px-3 ${
+          activeTool === null ? "flex" : "hidden"
+        }`}
+      >
         {activeTool === null && (
           <div
             onPointerDown={onTlHandleDown}
@@ -3115,8 +3264,10 @@ export default function VideoEditor({
 
       {/* TIMELINE — Trim/Crop swap in a focused single-track view; otherwise the
           full Video/Audio/Voice/Captions/Zoom timeline. All edit the same spec live. */}
-      {activeTool === "trim" ? (
-        <TrimTrack
+      {activeTool !== null && (
+        <ToolDock>
+          {activeTool === "trim" ? (
+            <TrimTrack
           sectionRef={timelineRef}
           spec={spec}
           source={source}
@@ -3161,7 +3312,10 @@ export default function VideoEditor({
           onRemoveAll={removeAllCrops}
           onDone={() => setActiveTool(null)}
         />
-      ) : (
+          ) : null}
+        </ToolDock>
+      )}
+      {activeTool === null && (
         <TimelineTracks
           sectionRef={timelineRef}
           spec={spec}
@@ -4535,6 +4689,69 @@ type TrimLayoutItem = PackedItem;
 // footage and scrolls sideways, instead of squeezing the whole recording into
 // the page width (unreadable on a long recording). The Zoom slider multiplies it.
 const TRIM_PX_PER_SEC = 24;
+
+/** The Trim / Crop view's frame. Those views size to their content; this adds the
+ *  same top grip as the overview timeline (whose grip lives on the tool-chip row,
+ *  hidden while a tool is open): drag up for more room, down to give it to the
+ *  preview, double-click for the natural height. Remembered per browser. */
+const TOOL_H_KEY = "tl.toolHeight";
+function ToolDock({ children }: { children: React.ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const drag = useRef<{ y0: number; h0: number } | null>(null);
+  const [h, setH] = useState<number | null>(() => {
+    try {
+      const v = Number(localStorage.getItem(TOOL_H_KEY));
+      return v > 0 ? v : null;
+    } catch {
+      return null;
+    }
+  });
+  const store = (v: number | null) => {
+    try {
+      if (v == null) localStorage.removeItem(TOOL_H_KEY);
+      else localStorage.setItem(TOOL_H_KEY, String(Math.round(v)));
+    } catch {
+      /* storage blocked — the size just won't persist */
+    }
+  };
+  return (
+    <div
+      ref={ref}
+      className="relative flex-none overflow-y-auto"
+      style={h != null ? { height: h } : undefined}
+    >
+      <div
+        onPointerDown={(e) => {
+          drag.current = { y0: e.clientY, h0: ref.current?.getBoundingClientRect().height ?? 0 };
+          e.currentTarget.setPointerCapture(e.pointerId);
+        }}
+        onPointerMove={(e) => {
+          const d = drag.current;
+          if (!d) return;
+          const max = Math.round(window.innerHeight * 0.7);
+          setH(Math.max(80, Math.min(max, d.h0 + (d.y0 - e.clientY))));
+        }}
+        onPointerUp={() => {
+          if (!drag.current) return;
+          drag.current = null;
+          store(ref.current?.getBoundingClientRect().height ?? null);
+        }}
+        onPointerCancel={() => {
+          drag.current = null;
+        }}
+        onDoubleClick={() => {
+          setH(null);
+          store(null);
+        }}
+        title="Drag to resize. Double-click to reset."
+        className="group sticky top-0 z-30 -mb-3 flex h-3 cursor-ns-resize touch-none items-center justify-center"
+      >
+        <span className="h-1 w-12 rounded-full bg-[var(--border)] transition-colors group-hover:bg-[#1E8F8E]" />
+      </div>
+      {children}
+    </div>
+  );
+}
 
 function TrimTrack({
   sectionRef,

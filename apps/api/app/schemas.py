@@ -53,7 +53,7 @@ class ProjectCreate(BaseModel):
     name: str = Field(min_length=1, max_length=200)
 
 
-class ProjectRename(BaseModel):
+class ProjectUpdate(BaseModel):
     name: str = Field(min_length=1, max_length=200)
 
 

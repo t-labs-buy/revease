@@ -50,7 +50,7 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
         </Link>
 
         <section className="animate-fade-in mt-4 flex flex-wrap items-end justify-between gap-4">
-          <div>
+          <div className="min-w-0 max-w-full">
             <h1 className="text-[34px] font-bold leading-[1.15] tracking-tight text-[var(--text)]">
               {project ? (
                 <EditableTitle

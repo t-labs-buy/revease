@@ -39,7 +39,7 @@ export function EditableTitle({
   };
 
   const commit = async () => {
-    const name = draft.trim();
+    const name = draft.trim().replace(/\s+/g, " ");
     setEditing(false);
     if (!name || name === shown) return;
     const prev = shown;
