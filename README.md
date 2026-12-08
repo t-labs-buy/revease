@@ -9,6 +9,7 @@ The product is **RevEase**; the code, packages and `REFRACT_` settings say **Ref
 | | |
 |---|---|
 | **Capture** | Screen recorder, file upload (MP4/MOV/WebM, resumable), MV3 extension, or AI-driven "Auto Record" — **up to 500 MB and 30 minutes per video**; recordings stop and save themselves at the limit, longer files are split into parts |
+| **AI Video** | Describe a video or attach a PowerPoint; AI writes a storyboard you can edit, then it is drawn and narrated and opens in the editor |
 | **Understand** | Converts the recording, transcribes speech (Whisper), detects steps, labels them with Claude → a **Workflow Graph** |
 | **Video** | Studio editor: script, voiceover (Kokoro TTS), click-zooms, captions, crops, brand kit; renders only changed scenes |
 | **Documentation** | AI-written guide (overview, prerequisites, steps with tips) + a snapshot per step grabbed at the click and highlighted; inline editing; export **Word / PDF / Markdown**; share links |

@@ -53,6 +53,18 @@ def enqueue_autoedit(job_id: str) -> None:
     _send("refract.autoedit.run", [job_id])
 
 
+def enqueue_studio(project_id: str, token: str) -> None:
+    """Draw and assemble an AI Video from its storyboard."""
+    _send("refract.studio.run", [project_id, token])
+
+
+def enqueue_studio_capture(
+    project_id: str, token: str, text: str, minutes: float, mode: str = "ask"
+) -> None:
+    """Film the links in an AI Video chat message, then write its storyboard."""
+    _send("refract.studio.capture", [project_id, token, text, minutes, mode])
+
+
 def enqueue_voice_preview(voice_id: str) -> None:
     """Synthesize a voice sample clip (cached)."""
     _send("refract.tts.preview", [voice_id])

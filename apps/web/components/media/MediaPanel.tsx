@@ -68,6 +68,7 @@ export function MediaPanel({
   totalMs,
   selOverlay,
   setSelOverlay,
+  videoAspect,
 }: {
   spec: EditSpec;
   patchSpec: (p: Partial<EditSpec>) => void;
@@ -75,6 +76,8 @@ export function MediaPanel({
   totalMs: number;
   selOverlay: string | null;
   setSelOverlay: (id: string | null) => void;
+  /** the recording's width/height: the export frame when aspect is "source" */
+  videoAspect: number;
 }) {
   const lib = useLibrary();
   const [filter, setFilter] = useState<Filter>("all");
@@ -146,7 +149,7 @@ export function MediaPanel({
     const nobg = a.kind === "image" && !!a.nobg_key;
     const key = assetKey(a, nobg);
     if (!key) return;
-    const frameAspect = ASPECT[spec.aspect] ?? 16 / 9;
+    const frameAspect = ASPECT[spec.aspect] ?? videoAspect;
     const mediaAspect = a.width && a.height ? a.width / a.height : 16 / 9;
     const w = a.kind === "video" ? 0.3 : 0.16;
     const h = Math.min(0.9, (w * frameAspect) / mediaAspect);

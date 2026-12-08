@@ -20,6 +20,7 @@ dependencies = [
     "opentelemetry-instrumentation-anthropic>=0.62.1",
     "python-dotenv>=1.2.2",
     "opencv-python-headless>=5.0.0.93",
+    "playwright>=1.49",
 ]
 
 [project.optional-dependencies]

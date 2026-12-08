@@ -14,6 +14,11 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from worker.pipeline.progress import check_cancelled
+
+# frames between cancel checks (~1s of footage at 30fps)
+FPS_CHECK = 30
+
 
 def _smoothstep(p: float) -> float:
     p = min(1.0, max(0.0, p))
@@ -124,6 +129,8 @@ def apply_zoom(src: Path, dst: Path, *, scale: float, cx: float, cy: float,
                 out = (acc / len(es)).astype(np.uint8)
             enc.stdin.write(out.tobytes())
             n += 1
+            if n % FPS_CHECK == 0:
+                check_cancelled()  # a cancelled render stops mid-scene, not after it
     finally:
         cap.release()
         enc.stdin.close()

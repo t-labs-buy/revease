@@ -9,6 +9,12 @@ Why a heartbeat: `updated_at` is how a redelivered or re-requested run tells a
 live stage (touched in the last few minutes) from one whose worker died. Some
 steps (an LLM call, a model load) report no progress for minutes, so a thread
 keeps touching the row while the stage runs.
+
+Why a cancel watch: an accidental "Generate Video" used to run to the end with
+no way to stop it. The API marks the row "cancelling"; a CancelWatch thread
+notices within a second, and the work stops at its next checkpoint — every
+ffmpeg call polls it (render._run kills the process) and so does every
+progress report.
 """
 
 from __future__ import annotations
@@ -19,7 +25,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from sqlalchemy import update
+from sqlalchemy import select, update
 
 from app.db import SessionLocal
 
@@ -100,6 +106,74 @@ class Heartbeat:
         self._stop.set()
         if self._thread:
             self._thread.join(timeout=2)
+
+
+class Cancelled(Exception):
+    """The user cancelled the job. Not a failure, and never retried."""
+
+
+CANCEL_STATUSES = ("cancelling", "cancelled")
+
+
+def read_status(model: Any, row_id: str) -> str | None:
+    db = SessionLocal()
+    try:
+        return db.scalar(select(model.status).where(model.id == row_id))
+    except Exception as e:  # best effort, like progress writes
+        log.debug("status read for %s %s failed: %s", model.__name__, row_id, e)
+        return None
+    finally:
+        db.close()
+
+
+class CancelWatch:
+    """Poll the row's status every `every` seconds while the block runs; once it
+    reads a cancel status, `check()` raises Cancelled. The watch in force is
+    `CancelWatch.active`, so code deep in the render (ffmpeg calls, the zoom
+    loop) can check it without being handed it."""
+
+    active: "CancelWatch | None" = None
+
+    def __init__(self, model: Any, row_id: str, every: float = 1.0):
+        self.model = model
+        self.row_id = row_id
+        self.every = every
+        self.cancelled = threading.Event()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self.every):
+            if read_status(self.model, self.row_id) in CANCEL_STATUSES:
+                self.cancelled.set()
+                return
+
+    def check(self) -> None:
+        if self.cancelled.is_set():
+            raise Cancelled()
+
+    def __enter__(self) -> "CancelWatch":
+        CancelWatch.active = self
+        self._thread = threading.Thread(target=self._loop, name=f"cancel-{self.row_id[:8]}", daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._stop.set()
+        if CancelWatch.active is self:
+            CancelWatch.active = None
+        if self._thread:
+            self._thread.join(timeout=2)
+
+
+def check_cancelled() -> None:
+    """Raise Cancelled when the job in progress was cancelled; no-op otherwise."""
+    if CancelWatch.active is not None:
+        CancelWatch.active.check()
+
+
+def cancel_requested() -> bool:
+    return CancelWatch.active is not None and CancelWatch.active.cancelled.is_set()
 
 
 def fmt_clock(seconds: float) -> str:

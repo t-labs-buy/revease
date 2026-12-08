@@ -10,6 +10,7 @@ from app.auth import CurrentUser
 from app.db import get_session
 from app.editspec import spoken_text
 from app.ownership import owned_project
+from app.llm import RateLimited
 from app.rewrite import generate_script, rewrite_lines, suggest_zooms_with_source
 from app.usage_tracking import current as usage, tracked
 
@@ -23,6 +24,15 @@ class RewriteReq(BaseModel):
 
 class RewriteOut(BaseModel):
     lines: list[str]
+    # lines a failed AI batch left as they were (the rest were rewritten)
+    unchanged: int = 0
+
+
+def _busy(e: RateLimited) -> HTTPException:
+    """The provider rate-limited us past every retry: a 503 the editor can
+    show as "busy, try again" rather than a raw upstream error."""
+    usage().failed("AI_RATE_LIMITED")
+    return HTTPException(status_code=503, detail=str(e))
 
 
 class GenReq(BaseModel):
@@ -55,7 +65,11 @@ def rewrite(
     try:
         # Pause markers are timing, not words: the model would read them as text.
         lines = [spoken_text(ln) for ln in payload.lines]
-        return RewriteOut(lines=rewrite_lines(lines, payload.instruction))
+        report: dict = {}
+        out = rewrite_lines(lines, payload.instruction, report=report)
+        return RewriteOut(lines=out, unchanged=report.get("unchanged", 0))
+    except RateLimited as e:
+        raise _busy(e)
     except Exception as e:  # surface a clean message to the editor
         raise HTTPException(status_code=502, detail=f"AI rewrite failed: {e}")
 
@@ -75,6 +89,8 @@ def generate(
             {**sc, "narration": spoken_text(str(sc.get("narration") or ""))} for sc in payload.scenes
         ]
         return RewriteOut(lines=generate_script(scenes, payload.title, payload.instruction))
+    except RateLimited as e:
+        raise _busy(e)
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"AI script generation failed: {e}")
 

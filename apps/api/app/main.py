@@ -28,6 +28,7 @@ from app.routers import (
     sessions,
     shares,
     skills,
+    studio,
     video,
     voices,
 )
@@ -83,6 +84,7 @@ app.include_router(packages.router)
 app.include_router(activity.router)
 app.include_router(uploads.router)
 app.include_router(library.router)
+app.include_router(studio.router)
 
 
 @app.get("/healthz", response_model=HealthOut)

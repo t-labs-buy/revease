@@ -299,3 +299,25 @@ def get_render(
     job_id: str, user: CurrentUser, db: Session = Depends(get_session)
 ) -> RenderJobOut:
     return _render_out(owned_render_job(db, user, job_id))
+
+
+@router.post("/render/{job_id}/cancel", response_model=RenderJobOut)
+@tracked("video", "cancel_render", "render.cancelled", "render", entity_id="job_id")
+def cancel_render(
+    job_id: str, user: CurrentUser, db: Session = Depends(get_session)
+) -> RenderJobOut:
+    """Stop an export. A queued job is cancelled outright (the worker drops it
+    when it comes up); a running one is marked "cancelling" and the worker stops
+    at its next checkpoint (within ~1s) and sets "cancelled". Clips finished so
+    far stay cached. A job that already ended is returned unchanged."""
+    job = owned_render_job(db, user, job_id)
+    if job.status == "pending":
+        job.status, job.message = "cancelled", "Cancelled"
+    elif job.status == "running":
+        job.status, job.message = "cancelling", "Cancelling…"
+    else:
+        usage().skip()
+        return _render_out(job)
+    db.commit()
+    db.refresh(job)
+    return _render_out(job)

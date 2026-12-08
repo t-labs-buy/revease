@@ -70,6 +70,18 @@ export async function deleteProject(projectId: string): Promise<void> {
   if (!r.ok) throw new Error(`deleteProject failed: ${r.status}`);
 }
 
+/** Rename a project; the server also sets the video title and locks the name
+ *  against the pipeline's auto-title. */
+export async function renameProject(projectId: string, name: string): Promise<Project> {
+  const r = await apiFetch(`/projects/${projectId}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name }),
+  });
+  if (!r.ok) throw new Error(`renameProject failed: ${r.status}`);
+  return r.json();
+}
+
 export async function toggleFavorite(projectId: string): Promise<Project> {
   const r = await apiFetch(`/projects/${projectId}/favorite`, { method: "POST" });
   if (!r.ok) throw new Error(`toggleFavorite failed: ${r.status}`);
@@ -406,6 +418,10 @@ export function scriptFit(spec: EditSpec): { words: number; budget: number; rati
     if (!n) continue;
     const pauseS = kept.reduce((t, w) => t + (pauseSeconds(w) ?? 0), 0);
     words += n;
+    if (kept.join(" ") === seg.made_for) {
+      budget += n;
+      continue;
+    }
     budget += sceneWordBudget((seg.source_end_ms - seg.source_start_ms) / 1000 - pauseS, speed);
   }
   return { words, budget, ratio: words ? Math.min(1, budget / words) : 1 };
@@ -428,9 +444,9 @@ export function sceneOverrun(
   if (seg.skipped || spec.voice.use_original) return null;
   const kept = seg.words.filter((_, i) => !seg.removed.includes(i));
   const words = kept.filter((w) => pauseSeconds(w) === null).length;
-  if (words === 0) return null;
+  if (words === 0 || kept.join(" ") === seg.made_for) return null;
   const pauseS = kept.reduce((t, w) => t + (pauseSeconds(w) ?? 0), 0);
-  const speed = (spec.voice.speed || 1) * Math.min(1.5, Math.max(1, spec.pace ?? 1));
+  const speed = (spec.voice.speed || 1) * Math.min(1.5, Math.max(1, spec.pace ?? 1)) * sceneTiming(seg).speed;
   const seconds = (seg.source_end_ms - seg.source_start_ms) / 1000 - pauseS;
   const budget = sceneWordBudget(seconds, speed);
   return words > budget ? { words, budget } : null;
@@ -454,12 +470,14 @@ export function estimateOutputMs(spec: EditSpec): number {
     // pause markers are silence, not words: counted by their length instead
     const words = kept.filter((w) => pauseSeconds(w) === null);
     const pauseMs = kept.reduce((t, w) => t + (pauseSeconds(w) ?? 0) * 1000, 0);
+    const { speed, holdMs } = sceneTiming(s);
+    const p = pace * speed;
     if (words.length === 0) {
-      body += Math.max(300, srcMs / pace);
+      body += Math.max(300, srcMs / p) + holdMs;
     } else if (useOriginal) {
-      body += Math.max(300, srcMs / pace);
+      body += Math.max(300, srcMs / p);
     } else {
-      body += Math.max(300, (words.length / (WPS * (spec.voice.speed || 1) * pace)) * 1000) + pauseMs;
+      body += Math.max(300, (words.length / (WPS * (spec.voice.speed || 1) * p)) * 1000) + pauseMs + holdMs;
     }
   }
   const inserts = effectiveInserts(spec).reduce((t, it) => t + insertDurationMs(it), 0);
@@ -838,11 +856,12 @@ export async function getAutoEdit(jobId: string): Promise<AutoEditJob> {
 }
 
 // ---- AI script rewrite ----
+// `unchanged`: lines a failed AI batch left as they were (the rest were rewritten).
 export async function rewriteLines(
   projectId: string,
   lines: string[],
   instruction?: string,
-): Promise<string[]> {
+): Promise<{ lines: string[]; unchanged: number }> {
   const r = await apiFetch(`/projects/${projectId}/rewrite`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -857,7 +876,8 @@ export async function rewriteLines(
     }
     throw new Error(detail);
   }
-  return (await r.json()).lines as string[];
+  const body = await r.json();
+  return { lines: body.lines as string[], unchanged: body.unchanged ?? 0 };
 }
 
 export async function generateScript(
@@ -1089,6 +1109,8 @@ export async function deletePackage(id: string): Promise<void> {
 
 // ---- video editor / render ----
 export interface EditSegment {
+  /** AI Video: the script this footage was drawn to fit (so its length is not a guess). */
+  made_for?: string;
   step_id: string;
   action?: string;
   target?: string;
@@ -1109,6 +1131,23 @@ export interface EditSegment {
   screenshot?: string | null;
   dirty?: boolean;
   skipped?: boolean; // greyed-out: kept in place on the timeline but skipped on playback + excluded from render
+  speed?: number; // per-scene tempo × the global pace (0.75–1.5); absent = 1
+  hold_ms?: number; // extra time on the scene's last frame (0–5000); absent = 0
+}
+
+// Mirrors app/editspec.py scene_timing — clamp ranges must match the worker's.
+export const SCENE_SPEED_MIN = 0.75;
+export const SCENE_SPEED_MAX = 1.5;
+export const SCENE_HOLD_MAX_MS = 5000;
+
+/** (speed, hold_ms) for one scene, clamped; (1, 0) when unset. */
+export function sceneTiming(seg: Pick<EditSegment, "speed" | "hold_ms">): { speed: number; holdMs: number } {
+  const sp = Number(seg.speed) || 1;
+  const hold = Math.round(Number(seg.hold_ms) || 0);
+  return {
+    speed: Math.round(Math.min(SCENE_SPEED_MAX, Math.max(SCENE_SPEED_MIN, sp)) * 100) / 100,
+    holdMs: Math.min(SCENE_HOLD_MAX_MS, Math.max(0, hold)),
+  };
 }
 
 export interface EditElement {
@@ -1185,11 +1224,21 @@ export const EXPORT_RESOLUTIONS: { value: ExportResolution; label: string }[] = 
   { value: "2160p", label: "4K" },
 ];
 
+// "source" keeps the recording's own shape; the fixed ones reframe (cover-crop).
+export type ExportAspect = "source" | "16:9" | "9:16" | "1:1";
+
+export const EXPORT_ASPECTS: { value: ExportAspect; label: string; ratio: number | null }[] = [
+  { value: "source", label: "Recording shape", ratio: null },
+  { value: "16:9", label: "16:9", ratio: 16 / 9 },
+  { value: "9:16", label: "9:16", ratio: 9 / 16 },
+  { value: "1:1", label: "1:1", ratio: 1 },
+];
+
 export interface EditSpec {
   graph_version: number;
   title: string;
   voice: { voice_id: string; speed: number; use_original?: boolean };
-  aspect: "16:9" | "9:16" | "1:1";
+  aspect: ExportAspect;
   // how the final file is encoded; clips are near-lossless regardless
   export?: { quality: ExportQuality; resolution: ExportResolution };
   intro: IntroOutroCard;
@@ -1599,6 +1648,14 @@ export async function renderVideo(projectId: string): Promise<RenderJob> {
   const r = await apiFetch(`/projects/${projectId}/video/render`, { method: "POST" });
   if (!r.ok) throw new Error(`renderVideo failed: ${r.status}`);
   pokeActivity();
+  return r.json();
+}
+
+/** Stop an export: queued → cancelled at once, running → "cancelling" until
+ *  the worker stops (within ~1s). Finished scenes stay cached for next time. */
+export async function cancelRender(jobId: string): Promise<RenderJob> {
+  const r = await apiFetch(`/render/${jobId}/cancel`, { method: "POST" });
+  if (!r.ok) throw new Error(`cancelRender failed: ${r.status}`);
   return r.json();
 }
 

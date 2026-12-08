@@ -16,6 +16,7 @@ import json
 import logging
 import re
 import subprocess
+import tempfile
 import textwrap
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,11 +25,18 @@ from typing import Any
 from sqlalchemy import select
 
 from app.db import SessionLocal
-from app.editspec import effective_inserts, effective_script, spoken_text, split_pauses
+from app.editspec import (
+    effective_inserts,
+    effective_script,
+    scene_timing,
+    spoken_text,
+    split_pauses,
+)
 from app.usage import record_event
 from app.models import MediaAsset, Project, RenderJob, VideoProject, WorkflowGraphRow
 from app.storage import store
 from app.usage_tracking import current as usage, email_for_user_id, tracked
+from worker.pipeline.progress import CancelWatch, Cancelled, cancel_requested, check_cancelled
 from worker.pipeline.placement import Placed, enable_expr, insert_slots, overlay_box, overlay_windows
 from worker.pipeline.smoothzoom import apply_zoom
 from worker.pipeline.timeline import StepInput, build_timeline
@@ -44,11 +52,20 @@ def _even(n: float) -> int:
     return max(2, int(round(n / 2)) * 2)  # yuv420p needs even dimensions
 
 
-def output_dims(aspect: str, short: int) -> tuple[int, int]:
+def output_dims(aspect: str, short: int, source_dims: tuple[int, int] | None = None) -> tuple[int, int]:
     """Frame size for `aspect` whose short side is `short` pixels. Both sides
     are even: "Match recording" can hand us a window share such as 1850x1053,
-    and libx264 refuses an odd yuv420p dimension outright."""
+    and libx264 refuses an odd yuv420p dimension outright. "source" keeps the
+    recording's own shape — a fixed 16:9 cover-cropped a 16:10 MacBook capture
+    by ~10% of its height, which users saw as the export "zooming in"."""
     short = _even(short)
+    if aspect == "source":
+        if not source_dims or min(source_dims) <= 0:
+            return (_even(short * 16 / 9), short)
+        sw, sh = source_dims
+        if sw >= sh:
+            return (_even(short * sw / sh), short)
+        return (short, _even(short * sh / sw))
     if aspect == "9:16":
         return (short, _even(short * 16 / 9))
     if aspect == "1:1":
@@ -64,7 +81,7 @@ def export_dims(spec: dict[str, Any], source_dims: tuple[int, int] | None) -> tu
         short = min(max(min(source_dims), 720), 2160)
     else:
         short = RESOLUTIONS.get(res, RESOLUTIONS[FALLBACK_RESOLUTION])
-    return output_dims(aspect, short)
+    return output_dims(aspect, short, source_dims)
 
 
 def export_quality(spec: dict[str, Any]) -> tuple[str, str, str]:
@@ -176,10 +193,29 @@ def _font() -> str | None:
 
 
 def _run(cmd: list[str]) -> bool:
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    if proc.returncode != 0:
-        log.warning("ffmpeg cmd failed: %s\n%s", " ".join(cmd), proc.stderr[-800:])
-        return False
+    """Run ffmpeg/ffprobe; False on a non-zero exit. While it runs, a cancelled
+    render kills it and raises Cancelled. ffmpeg writes straight to the cached
+    clip path (reused whenever it exists), so a killed encode's partial output
+    is deleted — otherwise the next export would reuse a truncated clip.
+    stderr goes to a temp file: a pipe nobody drains while polling fills up
+    and stalls ffmpeg."""
+    with tempfile.TemporaryFile(mode="w+") as err:
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=err, text=True)
+        while True:
+            try:
+                proc.wait(timeout=0.5)
+                break
+            except subprocess.TimeoutExpired:
+                if cancel_requested():
+                    proc.kill()
+                    proc.wait()
+                    if cmd and cmd[0] == "ffmpeg":
+                        Path(cmd[-1]).unlink(missing_ok=True)
+                    raise Cancelled()
+        if proc.returncode != 0:
+            err.seek(0)
+            log.warning("ffmpeg cmd failed: %s\n%s", " ".join(cmd), err.read()[-800:])
+            return False
     return True
 
 
@@ -1018,7 +1054,7 @@ class StepAudio:
 
 
 def _paused_step_audio(
-    parts: list[str | float], *, work: Path, voice: dict[str, Any], pace: float
+    parts: list[str | float], *, work: Path, voice: dict[str, Any], pace: float, gap_ms: int,
 ) -> StepAudio | None:
     """Voice a script that contains pause markers: each spoken stretch is
     synthesised on its own (so it shares the TTS cache with any other scene
@@ -1048,18 +1084,18 @@ def _paused_step_audio(
             cues.append((p, t, t + r.duration_ms))
             t += r.duration_ms
             cached = cached and r.cached
-    out = work / f"pad{SCENE_GAP_MS}_pz{_sha(names)}.wav"
+    out = work / f"pad{gap_ms}_pz{_sha(names)}.wav"
     if not out.exists():
         cmd = ["ffmpeg", "-y"]
         for p in inputs:
             cmd += ["-i", str(p)]
         chain = "".join(f"[{i}:a]" for i in range(len(inputs)))
         cmd += ["-filter_complex",
-                f"{chain}concat=n={len(inputs)}:v=0:a=1,apad=pad_dur={SCENE_GAP_MS / 1000:.3f}[a]",
+                f"{chain}concat=n={len(inputs)}:v=0:a=1,apad=pad_dur={gap_ms / 1000:.3f}[a]",
                 "-map", "[a]", "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le", str(out)]
         if not _run(cmd) or not out.exists():
             return None
-    return StepAudio(str(out), t + SCENE_GAP_MS, cached, SCENE_GAP_MS, cues)
+    return StepAudio(str(out), t + gap_ms, cached, gap_ms, cues)
 
 
 def compute_step_audio(
@@ -1071,11 +1107,19 @@ def compute_step_audio(
     live-preview so the two can never drift apart. A silent scene keeps its
     full source length (scaled only by `pace`); a narrated scene takes its
     real TTS length plus the SCENE_GAP_MS breather every narrated scene gets
-    in the render."""
+    in the render.
+
+    The scene's own `speed` multiplies `pace`, and its `hold_ms` lengthens the
+    clip; build_timeline then gives the scene a slot that long, so the picture
+    holds its last frame for the extra time. Unset (1.0, 0) leaves every file
+    name — and so every clip hash — exactly as it was."""
+    speed, hold_ms = scene_timing(s)
+    pace = pace * speed
+    gap_ms = SCENE_GAP_MS + hold_ms
     script = effective_script(s.get("words", []), s.get("removed", []))
     src_ms = max(0, s.get("source_end_ms", 0) - s.get("source_start_ms", 0))
     if not spoken_text(script):  # nothing to say (a lone pause marker counts as nothing)
-        dur_ms = max(300, int(src_ms / pace))
+        dur_ms = max(300, int(src_ms / pace)) + hold_ms
         apath = work / f"sil_{s['step_id']}_{dur_ms}.wav"
         if not apath.exists():
             _silent_wav(apath, dur_ms)
@@ -1091,19 +1135,19 @@ def compute_step_audio(
     # would change and nothing would be reused.
     parts = split_pauses(script)
     if any(isinstance(p, float) for p in parts):
-        paused = _paused_step_audio(parts, work=work, voice=voice, pace=pace)
+        paused = _paused_step_audio(parts, work=work, voice=voice, pace=pace, gap_ms=gap_ms)
         if paused is not None:
             return paused
         script = spoken_text(script)
     r = synth_step(script, media_root=store.root, voice_id=voice["voice_id"],
                     speed=voice.get("speed", 1.0) * pace)
     tts_local = store.local_path(r.storage_key)
-    padded = work / f"pad{SCENE_GAP_MS}_{tts_local.stem}.wav"
+    padded = work / f"pad{gap_ms}_{tts_local.stem}.wav"
     if not padded.exists():
-        _pad_audio(tts_local, padded, SCENE_GAP_MS)
-    dur_ms = r.duration_ms + SCENE_GAP_MS
+        _pad_audio(tts_local, padded, gap_ms)
+    dur_ms = r.duration_ms + gap_ms
     path = str(padded if padded.exists() else tts_local)
-    return StepAudio(path, dur_ms, r.cached, SCENE_GAP_MS)
+    return StepAudio(path, dur_ms, r.cached, gap_ms)
 
 
 @tracked("video", "render_video", "video.rendered", "render_job", entity_id="render_job_id")
@@ -1115,14 +1159,25 @@ def run_render(render_job_id: str) -> dict:
             log.warning("render job %s not found; skipping", render_job_id)
             usage().skip()
             return {"render_job_id": render_job_id, "skipped": "render job not found"}
+        if job.status in ("cancelling", "cancelled"):  # cancelled while queued
+            job.status = "cancelled"
+            job.message = "Cancelled"
+            db.commit()
+            usage().skip()
+            return {"render_job_id": render_job_id, "cancelled": True}
         job.status = "running"
         job.progress = 0.0
         job.message = "Preparing render…"
         db.commit()
         from worker.pipeline.progress import Heartbeat, Reporter
 
-        report = Reporter(RenderJob, job.id)
+        reporter = Reporter(RenderJob, job.id)
         heartbeat = Heartbeat(RenderJob, job.id).__enter__()
+        watch = CancelWatch(RenderJob, job.id).__enter__()
+
+        def report(progress: float | None = None, message: str | None = None) -> None:
+            check_cancelled()  # every checkpoint is also a place to stop
+            reporter(progress, message)
 
         vp = db.get(VideoProject, job.video_project_id)
         owner = db.get(Project, vp.project_id)
@@ -1367,6 +1422,7 @@ def run_render(render_job_id: str) -> dict:
             "dims": list(dims),
         }
         report(0.96, "Saving the video…")
+        watch.__exit__(None, None, None)  # past the last checkpoint: finish
         store.commit(out_key)
         heartbeat.__exit__(None, None, None)
         job.output_key = out_key
@@ -1387,8 +1443,21 @@ def run_render(render_job_id: str) -> dict:
         )
         log.info("render done: %s", stats)
         return {"render_job_id": render_job_id, **stats}
+    except Cancelled:
+        # Not a failure: the clips finished so far stay cached (content-hashed),
+        # so exporting again picks up where this run stopped.
+        log.info("render %s cancelled", render_job_id)
+        watch.__exit__(None, None, None)
+        heartbeat.__exit__(None, None, None)
+        job.status = "cancelled"
+        job.message = "Cancelled"
+        db.commit()
+        usage().set(cancelled=True)
+        return {"render_job_id": render_job_id, "cancelled": True}
     except Exception as e:
         log.exception("render failed")
+        if "watch" in locals():
+            watch.__exit__(None, None, None)
         if "heartbeat" in locals():
             heartbeat.__exit__(None, None, None)
         if "job" in dir() and job is not None:

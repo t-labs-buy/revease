@@ -33,6 +33,10 @@ class Settings(BaseSettings):
     anthropic_model: str = "claude-opus-4-8"
     openrouter_api_key: str = ""
     openrouter_model: str = "anthropic/claude-opus-4.1"
+    # Parallel AI calls per request when a long script is split into batches.
+    # 8 at once drew 429s from OpenRouter on long scripts (AI Enhance failed);
+    # each call also retries with backoff (llm.py), so fewer in flight is safer.
+    ai_max_parallel: int = 4
     # OpenRouter *management* key (not a regular API key): lets the admin Usage
     # page read total AI spend for a date range from the analytics API.
     openrouter_management_key: str = ""
@@ -114,6 +118,18 @@ class Settings(BaseSettings):
     doc_snapshot_click_offset_ms: int = 150
     doc_snapshot_max_width: int = 1600
     doc_llm_timeout_s: int = 180
+
+    # --- AI Video (app/studio.py) ---
+    # OpenRouter model for storyboards; empty = openrouter_model. A storyboard is
+    # short structured writing, so a mid-price model does it for a fraction of the
+    # cost. Ignored when a direct Anthropic key is in use.
+    studio_model: str = "anthropic/claude-sonnet-5.5"
+    # Browser that draws the scenes. Empty = Google Chrome, else Playwright's own.
+    chrome_path: str = ""
+    studio_render_pages: int = 4  # scenes drawn at once
+    # Let the chat record links on private networks / localhost. Off: the browser
+    # runs on the server, so any user could otherwise film internal services.
+    studio_allow_private_urls: bool = False
 
     # --- TTS voice (keyless local). `kokoro` = high-quality neural (default),
     #     `piper` = lighter fallback, `openai` needs a key; else silent clips. ---

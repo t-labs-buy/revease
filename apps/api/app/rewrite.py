@@ -8,7 +8,8 @@ import json
 import re
 import logging
 
-from app.llm import complete, complete_vision, has_llm, provider_name
+from app.config import get_settings
+from app.llm import RateLimited, complete, complete_vision, has_llm, provider_name
 from app.tracing import observe
 
 log = logging.getLogger("refract.rewrite")
@@ -156,7 +157,8 @@ def _run_batches(items: list, work, *, size: int = BATCH, deadline_s: float | No
 
     deadline_s = AI_DEADLINE_S if deadline_s is None else deadline_s
     batches = [(i, items[i:i + size]) for i in range(0, len(items), size)]
-    pool = ThreadPoolExecutor(max_workers=min(8, len(batches)) or 1)
+    parallel = max(1, get_settings().ai_max_parallel)
+    pool = ThreadPoolExecutor(max_workers=min(parallel, len(batches)) or 1)
     futures = [pool.submit(work, start, batch) for start, batch in batches]
     done, _late = wait(futures, timeout=deadline_s)
     out = []
@@ -179,6 +181,8 @@ def _all_failed(errors: list[str]) -> RuntimeError:
     API error) — "did not answer in time" used to cover both and sent users
     retrying a prompt the model had answered in four seconds."""
     real = [e for e in errors if not e.startswith("no answer within")]
+    if any("rate limited" in e for e in real):
+        return RateLimited("the AI service is busy right now — wait about 30 seconds and try again")
     if real:
         return RuntimeError(f"the AI reply could not be used ({real[0]}) — try again")
     return RuntimeError("the AI did not answer in time — try again")
@@ -522,9 +526,13 @@ def suggest_zooms(scenes: list[dict]) -> list[dict]:
 
 
 @observe(name="ai-rewrite")
-def rewrite_lines(lines: list[str], instruction: str | None = None) -> list[str]:
+def rewrite_lines(
+    lines: list[str], instruction: str | None = None, report: dict | None = None
+) -> list[str]:
     """Return a rewritten version of each line (same length/order). Empty lines pass
-    through untouched; an empty rewrite falls back to the original."""
+    through untouched; an empty rewrite falls back to the original. `report`, when
+    given, gets `unchanged`: how many lines a failed batch left as they were, so
+    the editor can say so rather than pass a partial rewrite off as complete."""
     if not has_llm():
         raise RuntimeError("no AI key configured (set REFRACT_ANTHROPIC_API_KEY or REFRACT_OPENROUTER_API_KEY in .env)")
     clean = [ln.strip() for ln in lines]
@@ -543,5 +551,9 @@ def rewrite_lines(lines: list[str], instruction: str | None = None) -> list[str]
     out: list[str] = []
     for start, batch, res in results:  # a failed batch keeps the original lines
         out += res if res is not None else list(lines[start:start + len(batch)])
+    if report is not None:
+        report["unchanged"] = sum(
+            sum(1 for ln in batch if ln) for _, batch, res in results if res is None
+        )
     # keep the original where the model returned an empty string
     return [o or lines[i] for i, o in enumerate(out)]

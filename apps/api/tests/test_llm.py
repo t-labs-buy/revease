@@ -195,3 +195,65 @@ def test_generate_script_shows_the_model_each_scene_frame(monkeypatch):
     monkeypatch.setattr(rewrite, "complete", lambda *a, **k: '["x"]')
     assert rewrite.generate_script([{"target": "t", "narration": "", "seconds": 2}]) == ["x"]
     assert len(seen) == 1
+
+
+def _resp(status, body=None, headers=None):
+    def raise_for_status():
+        if status >= 400:
+            raise RuntimeError(f"HTTP {status}")
+
+    return SimpleNamespace(status_code=status, headers=headers or {}, raise_for_status=raise_for_status,
+                           json=lambda: body)
+
+
+def test_openrouter_retries_a_429_then_succeeds(monkeypatch):
+    """A burst of parallel rewrite batches drew 429s; one retry after the
+    server's Retry-After answers instead of failing AI Enhance outright."""
+    import httpx
+
+    ok = {"choices": [{"finish_reason": "stop", "message": {"content": "hi"}}]}
+    replies = [_resp(429, headers={"retry-after": "2"}), _resp(200, ok)]
+    waits: list[float] = []
+    monkeypatch.setattr(httpx, "post", lambda *a, **k: replies.pop(0))
+    monkeypatch.setattr(llm.time, "sleep", waits.append)
+    monkeypatch.setattr(llm, "get_settings", lambda: _settings(openrouter_api_key="k"))
+    assert llm.complete("s", "p") == "hi"
+    assert len(waits) == 1 and 1.6 <= waits[0] <= 2.4  # Retry-After, jittered
+
+
+def test_openrouter_429_after_every_retry_is_rate_limited(monkeypatch):
+    import httpx
+
+    calls = []
+    monkeypatch.setattr(httpx, "post", lambda *a, **k: calls.append(1) or _resp(429))
+    monkeypatch.setattr(llm.time, "sleep", lambda s: None)
+    monkeypatch.setattr(llm, "get_settings", lambda: _settings(openrouter_api_key="k"))
+    with pytest.raises(llm.RateLimited):
+        llm.complete("s", "p")
+    assert len(calls) == llm.ATTEMPTS
+
+
+def test_rewrite_reports_lines_a_failed_batch_left_unchanged(monkeypatch):
+    from app import rewrite
+
+    calls = []
+
+    def fake(system, prompt, **kw):
+        calls.append(prompt)
+        if len(calls) == 1:
+            raise llm.RateLimited("rate limited by the AI provider (429)")
+        return "[]"
+
+    lines = [f"line {i}" for i in range(45)]
+    monkeypatch.setattr(rewrite, "has_llm", lambda: True)
+    monkeypatch.setattr(rewrite, "_parse", lambda text, n: [f"new {k}" for k in range(n)])
+    monkeypatch.setattr(rewrite, "complete", fake)
+    report: dict = {}
+    out = rewrite.rewrite_lines(lines, report=report)
+    assert report["unchanged"] == sum(1 for o in out if not o.startswith("new")) and report["unchanged"] in (15, 30)
+
+    # every batch rate-limited: the caller gets RateLimited, not a generic error
+    monkeypatch.setattr(rewrite, "complete", lambda *a, **k: (_ for _ in ()).throw(
+        llm.RateLimited("rate limited by the AI provider (429)")))
+    with pytest.raises(llm.RateLimited):
+        rewrite.rewrite_lines(lines)

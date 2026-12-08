@@ -106,10 +106,11 @@ def _decoded_samples(path: Path) -> int:
 
 
 def test_exact_audio_is_the_slot_length_to_the_sample(tmp_path):
-    # 1.05 s = 25200 samples = 24.6 AAC frames: the encoded track decodes to a
-    # different length than the slot, which is what slid the narration at seams
+    # 1.05 s = 25200 samples = 24.6 AAC frames: with most ffmpeg builds the
+    # encoded track decodes to a different length than the slot, which is what
+    # slid the narration at seams. Some builds trim it exactly, so only the
+    # contract is asserted: the exact audio is the slot length either way.
     clip = _aac_clip(tmp_path / "c.mp4", 1.05, tone=True)
-    assert _decoded_samples(clip) != 25200
     wav = render._exact_audio(clip, 1050)
     assert _decoded_samples(wav) == 25200
     assert render._exact_audio(clip, 1050) == wav  # cached next to the clip
@@ -182,6 +183,18 @@ def test_export_dims_follow_resolution_and_aspect():
     assert export_dims({"aspect": "16:9"}, (1850, 1053)) == (1870, 1052)
     assert output_dims("9:16", 1053) == (1052, 1870)
     assert export_dims({"aspect": "16:9", "export": {"resolution": "nope"}}, None) == (1920, 1080)
+
+
+def test_source_aspect_keeps_the_recordings_shape():
+    """A 16:10 MacBook capture exported at a fixed 16:9 lost ~10% of its height to
+    the cover-crop; "source" (the default for new projects) keeps the whole frame."""
+    from worker.pipeline.render import export_dims, output_dims
+
+    assert export_dims({"aspect": "source"}, (1440, 900)) == (1440, 900)
+    assert export_dims({"aspect": "source"}, (2880, 1800)) == (2880, 1800)
+    assert export_dims({"aspect": "source", "export": {"resolution": "1080p"}}, (1440, 900)) == (1728, 1080)
+    assert export_dims({"aspect": "source", "export": {"resolution": "720p"}}, (900, 1600)) == (720, 1280)
+    assert output_dims("source", 1080, None) == (1920, 1080)  # unknown source: 16:9
 
 
 def test_export_quality_sets_the_final_encode_only():

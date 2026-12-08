@@ -72,17 +72,48 @@ def spoken_text(script: str) -> str:
     return " ".join(PAUSE_RE.sub(" ", script or "").split())
 
 
+# Per-scene timing, set in the editor's scene inspector. `speed` multiplies the
+# global pace for that scene only (voice tempo when narrated, footage tempo when
+# silent); `hold_ms` is extra time on the scene's last frame. Both are absent on
+# most scenes, and absent must mean exactly (1.0, 0) — the worker keys audio file
+# names off them, so a default that drifted would change every clip's hash.
+SCENE_SPEED_MIN = 0.75
+SCENE_SPEED_MAX = 1.5
+SCENE_HOLD_MAX_MS = 5000
+
+
+def scene_timing(seg: dict[str, Any]) -> tuple[float, int]:
+    """(speed, hold_ms) for one segment, clamped. (1.0, 0) when unset."""
+    try:
+        speed = float(seg.get("speed") or 1.0)
+    except (TypeError, ValueError):
+        speed = 1.0
+    try:
+        hold = int(seg.get("hold_ms") or 0)
+    except (TypeError, ValueError):
+        hold = 0
+    return (
+        round(min(SCENE_SPEED_MAX, max(SCENE_SPEED_MIN, speed)), 2),
+        min(SCENE_HOLD_MAX_MS, max(0, hold)),
+    )
+
+
 def voice_signature(spec: dict[str, Any]) -> str:
     """Content hash of what the AI-voice track (and its pacing timeline) depends
     on: each segment's spoken text, its source window, and whether it's in the
     mix at all. Editing the script, trimming a segment, toggling skip, or
     changing the global pace all change this, so the cached preview rebuilds
     instead of serving stale audio or stale pacing."""
-    payload = [
-        [int(s.get("source_start_ms", 0) or 0), int(s.get("source_end_ms", 0) or 0),
-         bool(s.get("skipped")), effective_script(s.get("words", []), s.get("removed", []))]
-        for s in spec.get("segments", [])
-    ]
+    payload = []
+    for s in spec.get("segments", []):
+        row: list[Any] = [
+            int(s.get("source_start_ms", 0) or 0), int(s.get("source_end_ms", 0) or 0),
+            bool(s.get("skipped")), effective_script(s.get("words", []), s.get("removed", [])),
+        ]
+        timing = scene_timing(s)
+        if timing != (1.0, 0):  # appended only when set: existing preview keys stay valid
+            row.append(list(timing))
+        payload.append(row)
     raw = json.dumps([payload, spec.get("pace"), spec.get("trim")], ensure_ascii=False)
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
 
@@ -158,7 +189,9 @@ def build_edit_spec(graph_json: dict[str, Any], viewport: dict[str, int] | None)
         "graph_version": graph_json.get("version", 1),
         "title": graph_json.get("title", "Workflow"),
         "voice": {"voice_id": "af_sarah", "speed": 1.0, "use_original": False},
-        "aspect": "16:9",
+        # aspect: "source" = the recording's own shape (never cropped). A fixed
+        # 16:9/9:16/1:1 is an explicit reframe and cover-crops what doesn't fit.
+        "aspect": "source",
         # export: the final file's frame size ("source" = the recording's own,
         # so nothing is stretched or shrunk) and how hard it is compressed (the
         # editor never changes quality; it is fixed at "high"). Clips that feed
@@ -214,6 +247,7 @@ def mark_dirty(old: dict[str, Any] | None, new: dict[str, Any]) -> dict[str, Any
             or prev.get("zoom") != seg.get("zoom")
             or prev.get("source_start_ms") != seg.get("source_start_ms")
             or prev.get("source_end_ms") != seg.get("source_end_ms")
+            or scene_timing(prev) != scene_timing(seg)
         )
         seg["dirty"] = bool(changed)
     return new

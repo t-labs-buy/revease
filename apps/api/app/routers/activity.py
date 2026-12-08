@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 from app.auth import CurrentUser
 from app.config import get_settings
 from app.db import get_session
-from app.models import CaptureSession, Document, Job, Project, RenderJob, VideoProject
+from app.models import CaptureSession, Document, Job, Project, RenderJob, StudioProject, VideoProject
 from app.ownership import project_ids_for
 from app.progress import summarize
 from app.schemas import ActivityItem
@@ -86,15 +86,28 @@ def list_activity(user: CurrentUser, db: Session = Depends(get_session)) -> list
         .join(VideoProject, VideoProject.id == RenderJob.video_project_id)
         .where(
             VideoProject.project_id.in_(pids),
-            or_(RenderJob.status.in_(("pending", "running")),
+            or_(RenderJob.status.in_(("pending", "running", "cancelling")),
                 RenderJob.updated_at >= (now - RECENT)),
         )
     ).all():
         out.append(ActivityItem(
             kind="render", project_id=project_id, project_name=names.get(project_id, "Project"),
-            status="queued" if job.status == "pending" else job.status, progress=job.progress,
+            # "cancelling" is still live until the worker stops; its message says so
+            status={"pending": "queued", "cancelling": "running"}.get(job.status, job.status),
+            progress=job.progress,
             message=job.message, href=f"/projects/{project_id}/video", started_at=_utc(job.created_at),
             updated_at=_utc(job.updated_at),
+        ))
+
+    # AI videos being drawn
+    for st in db.scalars(select(StudioProject).where(
+            StudioProject.project_id.in_(pids),
+            or_(StudioProject.status.in_(("queued", "running", "cancelling")),
+                StudioProject.status.in_(("ready", "error")) & (StudioProject.updated_at >= (now - RECENT))))):
+        out.append(ActivityItem(
+            kind="render", project_id=st.project_id, project_name=names.get(st.project_id, "Project"),
+            status={"cancelling": "running", "ready": "done"}.get(st.status, st.status),
+            progress=st.progress, message=st.message, href=f"/ask-ai?p={st.project_id}", updated_at=_utc(st.updated_at),
         ))
 
     order = {"running": 0, "stalled": 1, "queued": 2, "error": 3}

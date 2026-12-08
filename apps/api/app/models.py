@@ -67,6 +67,9 @@ class Project(Base):
     user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"), index=True, nullable=True)
     name: Mapped[str] = mapped_column(String, nullable=False)
     favorite: Mapped[int] = mapped_column(Integer, default=0)  # 0/1 — starred/pinned
+    # 1 once the user renamed the project: the pipeline's auto-title (run.py)
+    # must never overwrite a name someone typed. Nullable — added to live DBs.
+    name_locked: Mapped[int | None] = mapped_column(Integer, nullable=True, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
     sessions: Mapped[list["CaptureSession"]] = relationship(
@@ -411,6 +414,40 @@ class BrandPackage(Base):
     name: Mapped[str] = mapped_column(String, nullable=False)
     settings_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class StudioProject(Base):
+    """An AI Video: the chat, its storyboard and the state of generating it. One
+    per project. `plan_json` is what the user is editing, `built_json` what the
+    current video was made from; see app/studio.py for the shape."""
+
+    __tablename__ = "studio_projects"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=_uuid)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), unique=True, index=True)
+    messages_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
+    plan_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    built_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    slides_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
+    # [{id: img1|clip3, kind: picture|clip, label, key | session_id+t0+t1}, …]
+    media_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
+    ai_calls: Mapped[int] = mapped_column(Integer, default=0)
+    # One entry per AI call, as the provider billed it (studio.usage_entry). NULL on
+    # videos made before this was tracked.
+    usage_json: Mapped[list[dict[str, Any]] | None] = mapped_column(JSON, nullable=True)
+    # idle | queued | running | cancelling | ready | error | needs_login
+    status: Mapped[str] = mapped_column(String, default="idle")
+    progress: Mapped[float | None] = mapped_column(Float, nullable=True)
+    message: Mapped[str | None] = mapped_column(String, nullable=True)
+    error_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    # While needs_login: which site, why, and the message to go on with. Never the
+    # username or password (see app/onetime.py).
+    login_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    # The generate request the worker may act on; anything else is a stale delivery.
+    run_token: Mapped[str | None] = mapped_column(String, nullable=True)
+    session_id: Mapped[str | None] = mapped_column(String, nullable=True)  # the finished footage
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, onupdate=_now)
 
 
 class LibraryAsset(Base):

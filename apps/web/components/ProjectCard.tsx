@@ -2,7 +2,8 @@
 
 import Link from "next/link";
 import { useState } from "react";
-import { mediaUrl, toggleFavorite, type Project, type Session } from "@/lib/api";
+import { mediaUrl, renameProject, toggleFavorite, type Project, type Session } from "@/lib/api";
+import { EditableTitle } from "@/components/EditableTitle";
 import { fmtDateIST } from "@/lib/time";
 
 const GRADS = [
@@ -100,7 +101,18 @@ export function ProjectCard({
       </div>
       {/* body */}
       <div className="p-5">
-        <div className="truncate text-[17px] font-semibold text-[var(--text)]">{project.name}</div>
+        <div className="truncate text-[17px] font-semibold text-[var(--text)]">
+          {selectable ? (
+            project.name
+          ) : (
+            <EditableTitle
+              value={project.name}
+              clickToEdit={false}
+              label="Rename project"
+              onSave={(name) => renameProject(project.id, name)}
+            />
+          )}
+        </div>
         <div className="mt-1 text-sm text-[var(--text-2)]">
           {mine.length} capture{mine.length === 1 ? "" : "s"} • {fmtDate(project.created_at)}
         </div>

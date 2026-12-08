@@ -226,7 +226,7 @@ def test_voice_track_generated(spans):
 
 
 def test_ai_assist_events(spans, monkeypatch):
-    monkeypatch.setattr(rewrite_router, "rewrite_lines", lambda lines, instr: [x.upper() for x in lines])
+    monkeypatch.setattr(rewrite_router, "rewrite_lines", lambda lines, instr, **_kw: [x.upper() for x in lines])
     monkeypatch.setattr(rewrite_router, "generate_script", lambda scenes, title, instr: ["a", "b"])
     monkeypatch.setattr(rewrite_router, "suggest_zooms_with_source",
                         lambda scenes: ([{"scene": 0}], "anthropic:some-model"))
@@ -248,8 +248,22 @@ def test_ai_assist_events(spans, monkeypatch):
     assert a["usage.engine"] == "anthropic"  # provider only, never the model string
 
 
+def test_ai_rate_limit_is_a_503_with_its_own_code(spans, monkeypatch):
+    from app.llm import RateLimited
+
+    def busy(*_a, **_kw):
+        raise RateLimited("the AI service is busy right now — wait about 30 seconds and try again")
+
+    monkeypatch.setattr(rewrite_router, "rewrite_lines", busy)
+    pid = _project()
+    r = client.post(f"/projects/{pid}/rewrite", json={"lines": ["x"]})
+    assert r.status_code == 503 and "busy" in r.json()["detail"]
+    s = usage_spans(spans, "script.rewritten")[0]
+    assert s.attributes["usage.error.code"] == "AI_RATE_LIMITED"
+
+
 def test_ai_failure_is_marked_and_still_raises(spans, monkeypatch):
-    def boom(*_a):
+    def boom(*_a, **_kw):
         raise RuntimeError("upstream down")
 
     monkeypatch.setattr(rewrite_router, "rewrite_lines", boom)

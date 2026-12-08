@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.auth import CurrentUser
 from app.db import get_session
-from app.models import CaptureSession, Document, Project, ProjectCollaborator, User
+from app.models import CaptureSession, Document, Project, ProjectCollaborator, User, VideoProject
 from app.ownership import delete_project_cascade, owned_project, purge_media
-from app.schemas import ProjectCreate, ProjectOut
+from app.schemas import ProjectCreate, ProjectOut, ProjectRename
 from app.usage_tracking import tracked
 
 router = APIRouter(prefix="/projects", tags=["projects"])
@@ -114,6 +114,28 @@ def get_project(
     return _out(db, owned_project(db, user, project_id), user)
 
 
+@router.patch("/{project_id}", response_model=ProjectOut)
+@tracked("project", "rename_project", "project.renamed", "project", entity_id="project_id")
+def rename_project(
+    project_id: str, payload: ProjectRename, user: CurrentUser, db: Session = Depends(get_session)
+) -> ProjectOut:
+    """Rename a project. The name is then locked: re-processing a recording no
+    longer replaces it with an auto-generated title. The video title follows
+    (the editor shows one name, not two); it never enters a clip hash, so this
+    re-renders nothing."""
+    project = owned_project(db, user, project_id)
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="name must not be blank")
+    project.name = name
+    project.name_locked = 1
+    for vp in db.scalars(select(VideoProject).where(VideoProject.project_id == project.id)):
+        vp.edit_spec_json = {**(vp.edit_spec_json or {}), "title": name}
+    db.commit()
+    db.refresh(project)
+    return _out(db, project, user)
+
+
 @router.delete("/{project_id}", status_code=status.HTTP_204_NO_CONTENT)
 @tracked("project", "delete_project", "project.deleted", "project", entity_id="project_id")
 def delete_project(
@@ -126,7 +148,7 @@ def delete_project(
     project = owned_project(db, user, project_id, owner_only=True)
     sess_ids, vp_ids = delete_project_cascade(db, project)
     db.commit()
-    purge_media(sess_ids, vp_ids)  # the DB delete already succeeded
+    purge_media(sess_ids, vp_ids, project_id)  # the DB delete already succeeded
 
 
 @router.post("/{project_id}/favorite", response_model=ProjectOut)

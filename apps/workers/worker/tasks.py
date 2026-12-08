@@ -97,6 +97,24 @@ def run_autoedit_task(self, job_id: str):  # noqa: ANN001
         raise self.retry(exc=exc)
 
 
+@app.task(name="refract.studio.run")
+def run_studio_task(project_id: str, token: str):  # noqa: ANN001
+    """Generate an AI Video. Not retried: a failure is shown to the user, whose
+    next attempt reuses every scene already drawn."""
+    from worker.pipeline.studio_job import run_studio
+
+    return run_studio(project_id, token)
+
+
+@app.task(name="refract.studio.capture")
+def studio_capture_task(project_id: str, token: str, text: str, minutes: float, mode: str = "ask"):  # noqa: ANN001
+    """Record the pages linked in a chat message and write the storyboard. Not
+    retried: the chat says what went wrong and the user sends again."""
+    from worker.pipeline.studio_capture import run_studio_capture
+
+    return run_studio_capture(project_id, token, text, float(minutes), mode)
+
+
 @app.task(
     name="refract.document.generate",
     bind=True,

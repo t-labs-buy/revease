@@ -3,9 +3,10 @@
 # syntax=docker/dockerfile:1
 FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
 
-# ffmpeg/ffprobe are required by the render + auto-edit pipeline; curl fetches the TTS model.
+# ffmpeg/ffprobe are required by the render + auto-edit pipeline; curl fetches the TTS model;
+# chromium + fonts draw AI Video scenes (worker/pipeline/studio_render.py).
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ffmpeg curl \
+ && apt-get install -y --no-install-recommends ffmpeg curl chromium fonts-inter \
  && rm -rf /var/lib/apt/lists/*
 
 ENV PYTHONUNBUFFERED=1 \
@@ -32,7 +33,8 @@ RUN if [ "$WHISPER" = "1" ]; then \
 
 ENV PATH="/app/apps/workers/.venv/bin:$PATH" \
     REFRACT_DATA_DIR=/data \
-    REFRACT_MEDIA_DIR=/data/media
+    REFRACT_MEDIA_DIR=/data/media \
+    REFRACT_CHROME_PATH=/usr/bin/chromium
 
 COPY infra/docker/worker-entrypoint.sh /usr/local/bin/worker-entrypoint.sh
 RUN chmod +x /usr/local/bin/worker-entrypoint.sh

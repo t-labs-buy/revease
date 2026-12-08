@@ -141,7 +141,9 @@ def test_deferred_request_keeps_waiting_past_the_error_retry_limit(monkeypatch):
 
     monkeypatch.setattr("worker.pipeline.run.run_pipeline", lambda sid, tok: {"deferred": True})
     task = tasks.run_understanding
-    task.push_request(retries=50, id="t1", delivery_info={}, called_directly=False)
+    # is_eager: retry() still applies the retry limit (what this guards) but
+    # raises Retry instead of posting to the broker, so no Redis is needed
+    task.push_request(retries=50, id="t1", delivery_info={}, called_directly=False, is_eager=True)
     try:
         with pytest.raises(Retry):
             task("sid", "tok")

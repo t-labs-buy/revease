@@ -12,6 +12,11 @@
  * briefly shows the expanded state — the alternative (reading storage during
  * render) trips React's hydration check.
  *
+ * The video editor opens with the rail collapsed (it needs the width) without
+ * touching that remembered choice: a toggle there lasts until you leave the
+ * page. Theme and the account menu sit at the foot, since the editor has no
+ * top bar to hold them.
+ *
  * Shelved features stay listed but inert with a small "Beta" pill instead of a
  * "Coming soon" overlay, so the product doesn't advertise what it can't do yet.
  */
@@ -30,10 +35,14 @@ import {
   IconHome,
   IconLibrary,
   IconSettings,
+  IconSparkles,
   IconUsers,
   IconVideo,
 } from "@/components/icons";
+import { ThemeToggle } from "@/components/ThemeToggle";
+import { UserMenu } from "@/components/UserMenu";
 import { useAuth } from "@/contexts/AuthContext";
+import { EDITOR_ROUTE } from "@/lib/chrome";
 
 // The public share viewer and the auth screens get no app chrome.
 const HIDE_ON = [/^\/share\//, /^\/login$/, /^\/register$/];
@@ -52,6 +61,7 @@ interface Item {
 
 const MAIN: Item[] = [
   { href: "/", label: "Home", icon: IconHome, exact: true },
+  { href: "/ask-ai", label: "AI Video", icon: IconSparkles },
   { href: "/library", label: "Projects", icon: IconFolder, exact: true },
   { href: "/library?kind=video", label: "Videos", icon: IconVideo, exact: true },
   { href: "/library?kind=document", label: "Documents", icon: IconDoc, exact: true },
@@ -125,19 +135,28 @@ function SidebarInner() {
   const pathname = usePathname();
   const search = useSearchParams();
   const { user, isAdmin } = useAuth();
-  const [collapsed, setCollapsed] = useState(false);
+  const [stored, setStored] = useState(false);
+  // per-page override on the editor (null = its default, collapsed)
+  const [editorOpen, setEditorOpen] = useState<boolean | null>(null);
+  const onEditor = EDITOR_ROUTE.test(pathname);
+  useEffect(() => setEditorOpen(null), [pathname]);
+  const collapsed = onEditor ? !editorOpen : stored;
 
   // Restore the remembered state after mount (see module docstring).
   useEffect(() => {
     try {
-      setCollapsed(localStorage.getItem(STORAGE_KEY) === "collapsed");
+      setStored(localStorage.getItem(STORAGE_KEY) === "collapsed");
     } catch {
       /* storage unavailable: stay expanded */
     }
   }, []);
 
   const toggle = () => {
-    setCollapsed((v) => {
+    if (EDITOR_ROUTE.test(window.location.pathname)) {
+      setEditorOpen((v) => !v);
+      return;
+    }
+    setStored((v) => {
       const next = !v;
       try {
         localStorage.setItem(STORAGE_KEY, next ? "collapsed" : "expanded");
@@ -170,7 +189,7 @@ function SidebarInner() {
   return (
     <aside
       data-collapsed={collapsed ? "true" : undefined}
-      className={`sticky top-0 hidden h-screen flex-none flex-col bg-[var(--navy)] py-5 transition-[width] duration-200 ease-out md:flex ${
+      className={`sticky top-0 z-40 hidden h-screen flex-none flex-col bg-[var(--navy)] py-5 transition-[width] duration-200 ease-out md:flex ${
         collapsed ? "w-[68px] px-2.5" : "w-[240px] px-3"
       }`}
     >
@@ -212,6 +231,10 @@ function SidebarInner() {
         {FOOT.map((item) => (
           <NavItem key={item.href} item={item} active={isActive(item)} collapsed={collapsed} />
         ))}
+        <ThemeToggle variant="sidebar" compact={collapsed} />
+        <div className="my-1">
+          <UserMenu placement="side" showName={!collapsed} />
+        </div>
         <button
           onClick={toggle}
           aria-expanded={!collapsed}

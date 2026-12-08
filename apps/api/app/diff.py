@@ -117,6 +117,9 @@ def migrate_edit_spec(
             seg["words"] = old.get("words", seg["words"])
             seg["removed"] = old.get("removed", seg["removed"])
             seg["zoom"] = old.get("zoom", seg["zoom"])
+            for key in ("speed", "hold_ms"):  # per-scene timing from the inspector
+                if key in old:
+                    seg[key] = old[key]
             seg["dirty"] = False
         elif d and d["status"] == "changed" and old is not None:
             seg["dirty"] = True  # re-narrated -> regenerate this segment

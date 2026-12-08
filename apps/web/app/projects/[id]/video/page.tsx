@@ -1,7 +1,9 @@
 "use client";
 
+import { hasStudio } from "@/lib/studio";
 import { use, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   activeCrop,
   activeTimelineZoom,
@@ -9,6 +11,7 @@ import {
   cropList,
   type ZoomRegion,
   downloadMedia,
+  estimateOutputMs,
   fetchPreviewTimeline,
   getRender,
   getSessionDetail,
@@ -26,6 +29,8 @@ import {
   type ScriptMode,
   pollVoiceTrack,
   renderVideo,
+  cancelRender,
+  renameProject,
   rewriteLines,
   sceneWordBudget,
   startVoiceTrack,
@@ -35,7 +40,9 @@ import {
   type EditElement,
   type EditSegment,
   type EditSpec,
+  EXPORT_ASPECTS,
   EXPORT_RESOLUTIONS,
+  type ExportAspect,
   type ExportResolution,
   type PreviewTimeline,
   type PreviewTimelineSegment,
@@ -62,7 +69,12 @@ import { GenerateScriptModal } from "@/components/GenerateScriptModal";
 import { MediaPanel } from "@/components/media/MediaPanel";
 import { MediaOverlayLayer, MusicPreview } from "@/components/media/MediaOverlayLayer";
 import { TlMediaTrack } from "@/components/media/TlMediaTrack";
-import { resolveDuration } from "@/components/EditModals";
+import { ModalShell, resolveDuration } from "@/components/EditModals";
+import { EditableTitle } from "@/components/EditableTitle";
+import { Menu } from "@/components/editor/Menu";
+import { SceneInspector } from "@/components/editor/SceneInspector";
+import { SceneList } from "@/components/editor/SceneList";
+import { sceneThumb } from "@/components/editor/scene";
 import {
   Filmstrip,
   Waveform,
@@ -92,18 +104,12 @@ const ENHANCE_INSTR =
   "Tighten every line: remove filler, redundancy and hedging, fix awkward phrasing, and " +
   "make it crisp, natural to speak, and demo-ready. Keep all product and feature names.";
 
-type Tab =
-  | "Script"
-  | "AI Voice"
-  | "Zoom"
-  | "Background"
-  | "Media"
-  | "Trim"
-  | "Crop"
-  | "Elements"
-  | "Captions";
-const SIDE_TABS: Tab[] = ["Script", "AI Voice", "Zoom", "Background", "Media"];
-const TOOL_TABS: Tab[] = ["Elements"];
+// Left panel: what the video is made of. Right inspector: how the selected
+// thing looks and sounds. (One row of nine tabs used to hold both.)
+type Tab = "Scenes" | "Script" | "Media";
+const SIDE_TABS: Tab[] = ["Scenes", "Script", "Media"];
+type Insp = "Scene" | "Voice" | "Effects" | "Text";
+const INSP_TABS: Insp[] = ["Scene", "Voice", "Effects", "Text"];
 
 // Backdrop presets shared with the renderer (same ids in worker render.py).
 const BG_PRESETS: { id: string; label: string; css: string }[] = [
@@ -195,6 +201,10 @@ function segmentAtOutMs(outMs: number, tl: PreviewTimeline) {
   return segs.find((sg) => outMs < sg.out_end_ms) ?? segs[segs.length - 1];
 }
 
+/** Focus is in something that takes typing — editor shortcuts stand aside. */
+const isTyping = (t: EventTarget | null) =>
+  t instanceof HTMLElement &&
+  (t.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName));
 const mmss = (t: number) =>
   `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, "0")}`;
 /** Size a textarea to its content so the whole text is visible without scrolling. */
@@ -271,7 +281,11 @@ export default function VideoEditor({
   // Generate first asks for a brief (mandatory); this holds the pending call.
   const [genAsk, setGenAsk] = useState<{ fillEmptyOnly: boolean } | null>(null);
   const [source, setSource] = useState<string | null>(null);
-  const [tab, setTab] = useState<Tab>("Script");
+  const [tab, setTab] = useState<Tab>("Scenes");
+  const [insp, setInsp] = useState<Insp>("Scene");
+  // The scene the inspector edits. Follows the playhead (see below) and a
+  // click on a scene card or timeline block.
+  const [selIdx, setSelIdx] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [voiceNonce, setVoiceNonce] = useState(0);
@@ -299,7 +313,12 @@ export default function VideoEditor({
   // edge of the tool-chip row drags it: up for more rows, down to give the
   // preview more room. Persisted per browser as a convenience (guarded reads
   // and writes — storage can be blocked).
-  const TL_DEFAULT = 224;
+  const TL_DEFAULT = 148; // four 36px rows, so the preview gets the height; drag the grip for more
+  // made with AI Video? then offer the way back to its chat
+  const [aiVideo, setAiVideo] = useState(false);
+  useEffect(() => {
+    hasStudio(id).then(setAiVideo).catch(() => {});
+  }, [id]);
   const TL_MIN = 0; // all the way down: the tracks fold away, the chip row stays
   const [tlHeight, setTlHeight] = useState<number>(() => {
     try {
@@ -442,6 +461,41 @@ export default function VideoEditor({
   const aiVoiceActive = !!voiceUrl && wantAiVoice;
   const dirty =
     !!spec && !!savedSpec && JSON.stringify(spec) !== JSON.stringify(savedSpec);
+  const dirtyRef = useRef(false);
+  dirtyRef.current = dirty;
+
+  // Leaving with unsaved edits used to drop them silently. A tab close/reload
+  // gets the browser's own prompt; an in-app link (Back, Document, the
+  // sidebar) is caught here and asks Save & leave / Discard / Cancel. Browser
+  // Back is a popstate Next handles itself and is not caught.
+  const router = useRouter();
+  const [leaveTo, setLeaveTo] = useState<string | null>(null);
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (!dirtyRef.current) return;
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    const onClick = (e: MouseEvent) => {
+      if (!dirtyRef.current || e.defaultPrevented || e.button !== 0) return;
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return; // new tab/window
+      const a = (e.target as Element | null)?.closest?.("a[href]") as HTMLAnchorElement | null;
+      if (!a || a.target === "_blank" || a.hasAttribute("download")) return;
+      const url = new URL(a.href, window.location.href);
+      if (url.origin !== window.location.origin) return;
+      if (url.pathname === window.location.pathname) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setLeaveTo(url.pathname + url.search + url.hash);
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    document.addEventListener("click", onClick, true);
+    return () => {
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      document.removeEventListener("click", onClick, true);
+    };
+  }, []);
+  const [savedAt, setSavedAt] = useState<Date | null>(null);
   // Only the fields the narration audio actually depends on. Visual edits —
   // zoom, crop, elements, captions, background… — must NOT prompt a voice
   // refresh: the voice track never hears them.
@@ -456,6 +510,8 @@ export default function VideoEditor({
         g.skipped ?? false,
         g.source_start_ms,
         g.source_end_ms,
+        g.speed ?? 1,
+        g.hold_ms ?? 0,
       ]),
     });
   // signature of the spec the CURRENT voice track was built from
@@ -1025,6 +1081,14 @@ export default function VideoEditor({
     return () => ro.disconnect();
   }, [source, showRender]);
 
+  // How much of the recording a fixed export shape cuts away (cover-crop in the
+  // worker's _fit_filter). The preview always shows the whole recording, so say it.
+  const aspectCropPct = useMemo(() => {
+    const ratio = EXPORT_ASPECTS.find((a) => a.value === spec?.aspect)?.ratio;
+    if (!ratio || !videoAspect) return 0;
+    return Math.round((1 - Math.min(ratio, videoAspect) / Math.max(ratio, videoAspect)) * 100);
+  }, [spec?.aspect, videoAspect]);
+
   // Largest box of the video's aspect that fits the stage. With a backdrop on,
   // the outer frame pads 1.3% / 2.6% — percentage padding is relative to the
   // containing block's WIDTH, i.e. the stage width — so reserve that first.
@@ -1128,6 +1192,8 @@ export default function VideoEditor({
     const onKey = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
       if (!mod) return;
+      // inside a text field ⌘Z is the browser's own text undo, not the editor's
+      if (isTyping(e.target)) return;
       const k = e.key.toLowerCase();
       if (k === "z" && !e.shiftKey) {
         e.preventDefault();
@@ -1196,11 +1262,16 @@ export default function VideoEditor({
         .map((s, i) => ({ i, t: eff(s) }))
         .filter((x) => x.t.trim());
       if (!targets.length) return;
-      const out = await rewriteLines(
+      const { lines: out, unchanged } = await rewriteLines(
         id,
         targets.map((x) => x.t),
         instruction ?? TONE_INSTR[tone],
       );
+      if (unchanged > 0)
+        setError(
+          `Rewrote ${targets.length - unchanged} of ${targets.length} lines — the AI was busy, ` +
+            `so ${unchanged} kept their old text. Run it again to finish them.`,
+        );
       setSpec((s) => {
         if (!s) return s;
         const segs = [...s.segments];
@@ -1361,14 +1432,14 @@ export default function VideoEditor({
     }
   }
 
-  async function rewriteOne(i: number) {
+  async function rewriteOne(i: number, instruction?: string) {
     if (!spec || rewriting !== null) return;
     const t = eff(spec.segments[i]);
     if (!t.trim()) return;
     setRewriting(i);
     setError(null);
     try {
-      const out = await rewriteLines(id, [t], TONE_INSTR[tone]);
+      const { lines: out } = await rewriteLines(id, [t], instruction ?? TONE_INSTR[tone]);
       setSegText(i, out[0] || t);
     } catch (e) {
       setError(String(e instanceof Error ? e.message : e));
@@ -1377,19 +1448,34 @@ export default function VideoEditor({
     }
   }
 
-  async function save() {
-    if (!spec) return;
+  async function save(): Promise<boolean> {
+    if (!spec) return false;
     setSaving(true);
     try {
       const v = await patchVideo(id, spec);
       setSpec(v.edit_spec);
       setSavedSpec(v.edit_spec);
+      setSavedAt(new Date());
       setError(null);
+      return true;
     } catch (e) {
       setError(String(e));
+      return false;
     } finally {
       setSaving(false);
     }
+  }
+
+  async function leave(mode: "save" | "discard") {
+    const to = leaveTo;
+    if (!to) return;
+    if (mode === "save" && !(await save())) {
+      setLeaveTo(null); // the error banner says why; stay on the page
+      return;
+    }
+    dirtyRef.current = false;
+    setLeaveTo(null);
+    router.push(to);
   }
 
   async function discard() {
@@ -1422,7 +1508,7 @@ export default function VideoEditor({
       pollRef.current = setInterval(async () => {
         const r = await getRender(job.id);
         setRender(r);
-        if (r.status === "done" || r.status === "error") {
+        if (r.status === "done" || r.status === "error" || r.status === "cancelled") {
           if (pollRef.current) clearInterval(pollRef.current);
           setRendering(false);
           if (r.status === "done") {
@@ -1447,6 +1533,20 @@ export default function VideoEditor({
     } catch (e) {
       setError(String(e));
       setRendering(false);
+    }
+  }
+
+  async function stopRender() {
+    if (!render || !["pending", "running"].includes(render.status)) return;
+    try {
+      const r = await cancelRender(render.id);
+      setRender(r);
+      if (r.status === "cancelled") {
+        if (pollRef.current) clearInterval(pollRef.current);
+        setRendering(false);
+      } // "cancelling": the poll picks up "cancelled" once the worker stops
+    } catch (e) {
+      setError(String(e));
     }
   }
 
@@ -1522,6 +1622,48 @@ export default function VideoEditor({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeIdx, playing, tab]);
 
+  // the inspector follows the playhead; a click elsewhere selects directly
+  useEffect(() => {
+    if (activeIdx >= 0) setSelIdx(activeIdx);
+  }, [activeIdx]);
+  // one filmstrip feeds the scene cards, the inspector and the Video track
+  const frames = useFilmstrip(source, 24);
+  const segCount = spec?.segments.length ?? 0;
+  const sel = Math.min(selIdx, Math.max(0, segCount - 1));
+
+  // Editor shortcuts (ignored while typing): Space play/pause, ←/→ seek 1s
+  // (Shift 5s), S split at the playhead, Delete removes the selected scene,
+  // ⌘S keeps changes. A ref so the listener always sees the latest state.
+  const keyRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  keyRef.current = (e: KeyboardEvent) => {
+    if (!spec) return;
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      if (dirty && !saving) void save();
+      return;
+    }
+    if (isTyping(e.target) || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.key === " ") {
+      e.preventDefault();
+      togglePlay();
+    } else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      e.preventDefault();
+      const step = (e.shiftKey ? 5 : 1) * (e.key === "ArrowLeft" ? -1 : 1);
+      seekTo(Math.max(0, Math.min(dur || 0, cur + step)));
+    } else if (e.key.toLowerCase() === "s" && activeIdx >= 0) {
+      e.preventDefault();
+      splitSegment(activeIdx, cur * 1000);
+    } else if ((e.key === "Delete" || e.key === "Backspace") && spec.segments[sel]) {
+      e.preventDefault();
+      deleteSegment(sel);
+    }
+  };
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => keyRef.current(e);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
   if (!spec) {
     return (
       <main className="mx-auto max-w-4xl px-6 py-12">
@@ -1549,9 +1691,9 @@ export default function VideoEditor({
     (zWin.end_ms ?? 0) <= (zWin.start_ms ?? 0) ||
     (cur * 1000 >= zWin.start_ms! && cur * 1000 < zWin.end_ms!);
   const segZoomOn =
-    !!activeSeg?.zoom.enabled && (playing || tab === "Zoom") && inZoomWindow;
+    !!activeSeg?.zoom.enabled && (playing || insp === "Effects") && inZoomWindow;
   const zoomSrc =
-    playing || tab === "Zoom"
+    playing || insp === "Effects"
       ? (tlz ?? (segZoomOn ? activeSeg!.zoom : null))
       : null;
   const zoomOn = !!zoomSrc;
@@ -1653,79 +1795,114 @@ export default function VideoEditor({
   const editEnd = keptEndMs > 0 ? Math.min(dur || keptEndMs / 1000, keptEndMs / 1000) : dur;
   const query = q.trim().toLowerCase();
 
-  const CHIPS: {
-    key: Tab | "trim" | "crop" | "soon" | "enhance";
-    label: string;
-    icon: string;
-    soon?: boolean;
-  }[] = [
-      { key: "trim", label: "Trim", icon: "✂" },
-      { key: "crop", label: "Crop", icon: "⛶" },
-      { key: "soon", label: "Rotate", icon: "⟳", soon: true },
-      { key: "soon", label: "Blur", icon: "◐", soon: true },
-      { key: "Elements", label: "Elements", icon: "✦" },
-      { key: "Captions", label: "Captions", icon: "CC" },
-      { key: "enhance", label: "AI Enhance", icon: "✨" },
-    ];
+  const toolBtn =
+    "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-[13px] font-medium text-[var(--text-2)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--text)] disabled:cursor-not-allowed disabled:opacity-40";
+  const toolOn = "bg-[var(--brand-soft)] text-[var(--brand)] hover:bg-[var(--brand-soft)] hover:text-[var(--brand)]";
+  const selectCls =
+    "h-8 rounded-lg border border-[var(--border)] bg-[var(--card)] px-2 text-xs text-[var(--text-2)] hover:border-[var(--border-strong)]";
+  const tabCls = (on: boolean) =>
+    `relative px-3 py-2.5 text-[13px] font-medium transition-colors ${on
+      ? "text-[var(--brand)] after:absolute after:inset-x-2 after:bottom-0 after:h-0.5 after:rounded-full after:bg-[var(--brand)]"
+      : "text-[var(--text-2)] hover:text-[var(--text)]"
+    }`;
+  const sceneActive = activeIdx >= 0;
+  // ⏮ / ⏭: previous / next kept scene (⏮ mid-scene first returns to its start)
+  const goScene = (d: -1 | 1) => {
+    const now = cur * 1000;
+    const kept = spec.segments.map((s, i) => ({ s, i })).filter((x) => !x.s.skipped);
+    const to = d > 0
+      ? kept.find((x) => x.s.source_start_ms > now + 50)
+      : [...kept].reverse().find((x) => x.s.source_start_ms < now - 600);
+    if (to) {
+      setSelIdx(to.i);
+      seekTo(to.s.source_start_ms / 1000);
+    } else if (d < 0) seekTo(0);
+  };
+  const selectScene = (i: number) => {
+    setSelIdx(i);
+    setInsp("Scene");
+    const s = spec.segments[i];
+    if (s) seekTo(s.source_start_ms / 1000);
+  };
 
   return (
-    // The editor fills the viewport below the shared top bar (h-14) and has no
-    // footer (Footer hides on this route); h-screen plus those made the whole
-    // page scroll by their height.
-    <div className="flex h-[calc(100dvh-3.5rem)] flex-col bg-[var(--bg)] text-[var(--text)]">
-      {/* header */}
-      <header className="flex items-center justify-between gap-4 border-b border-[var(--border)] bg-[var(--card)] px-6 py-3">
-        <div className="flex min-w-0 items-center gap-3">
-          <Link
-            href={`/projects/${id}`}
-            className="btn btn-ghost -ml-3 flex h-12 w-12 items-center justify-center text-2xl leading-none"
-            title="Back to project"
-            aria-label="Back to project"
-          >
-            ←
-          </Link>
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <input
-                value={spec.title}
-                onChange={(e) => setSpec({ ...spec, title: e.target.value })}
-                title="Video title — also the default text for a new title card (Media tab)"
-                className="min-w-0 flex-1 truncate rounded px-1 -mx-1 text-[17px] font-semibold tracking-tight text-[var(--text)] hover:bg-[var(--hover)] focus:bg-[var(--hover)] focus:outline-none"
-              />
-              <Link
-                href={`/projects/${id}/document`}
-                className="rounded-lg px-2 py-0.5 text-xs font-medium text-[var(--text-2)] hover:bg-[var(--hover)]"
-              >
-                Document
-              </Link>
-            </div>
-            <div className="text-[11px] text-[var(--text-3)]">
-              {saving
-                ? "Saving…"
-                : dirty
-                  ? "Unsaved changes"
-                  : "Saved just now"}
-            </div>
-          </div>
+    // The editor fills the whole viewport: the shared top bar and the footer
+    // both stand aside on this route (lib/chrome.ts, Footer), so the preview
+    // gets that height.
+    <div className="flex h-[100dvh] flex-col bg-[var(--bg)] text-[var(--text)]">
+      {/* header: name + save state · history · output shape · share · export */}
+      <header className="flex h-14 shrink-0 items-center gap-3 border-b border-[var(--border)] bg-[var(--card)] px-3">
+        <Link
+          href={`/projects/${id}`}
+          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-xl leading-none text-[var(--text-2)] hover:bg-[var(--hover)] hover:text-[var(--text)]"
+          title="Back to project"
+          aria-label="Back to project"
+        >
+          ←
+        </Link>
+        <div className="min-w-0 max-w-[340px]">
+          <EditableTitle
+            value={spec.title}
+            label="Rename project"
+            className="text-[16px] font-semibold tracking-tight text-[var(--text)]"
+            onSave={async (name) => {
+              // the server renames the project AND sets the video title;
+              // mirror it in both copies so it is not shown as an unsaved edit
+              await renameProject(id, name);
+              setSpec((s) => (s ? { ...s, title: name } : s));
+              setSavedSpec((s) => (s ? { ...s, title: name } : s));
+            }}
+          />
         </div>
-        <div className="flex items-center gap-2">
-          {!dirty && (
-            <span className="hidden text-xs text-[var(--text-3)] sm:inline">
-              Saved
-            </span>
+        <span
+          className={`hidden shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-xs md:inline-flex ${dirty ? "bg-amber-500/10 text-amber-600" : "text-[var(--text-3)]"}`}
+        >
+          {saving ? (
+            <>
+              <Spinner className="h-3 w-3" /> Saving…
+            </>
+          ) : dirty ? (
+            <>
+              <span className="h-1.5 w-1.5 rounded-full bg-amber-500" /> Unsaved changes
+            </>
+          ) : (
+            <>
+              <span className="text-emerald-500">✓</span>
+              {savedAt
+                ? `Saved ${savedAt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`
+                : "All changes saved"}
+            </>
           )}
+        </span>
+
+        <div className="ml-auto flex min-w-0 items-center gap-1.5">
+          <button onClick={undo} disabled={!histState.canUndo} title="Undo (⌘Z)" aria-label="Undo" className={`${toolBtn} w-8 justify-center px-0 text-base`}>
+            ↶
+          </button>
+          <button onClick={redo} disabled={!histState.canRedo} title="Redo (⌘⇧Z)" aria-label="Redo" className={`${toolBtn} w-8 justify-center px-0 text-base`}>
+            ↷
+          </button>
+          <span className="mx-1 h-5 w-px bg-[var(--border)]" />
           <select
-            value={String(spec.pace ?? 1.0)}
-            onChange={(e) => setSpec({ ...spec, pace: Number(e.target.value) })}
-            title="Video pace — applies the same tempo to every scene, narrated or silent"
-            className="rounded-lg border border-[var(--border)] bg-[var(--card)] px-2 py-1.5 text-xs text-[var(--text-2)]"
+            value={spec.aspect ?? "16:9"}
+            onChange={(e) => setSpec({ ...spec, aspect: e.target.value as ExportAspect })}
+            title="Video shape — Recording shape keeps the whole recording. A fixed shape (16:9, 9:16, 1:1) crops whatever doesn't fit. Changing it re-exports every scene."
+            className={selectCls}
           >
-            {[1, 1.1, 1.25, 1.5].map((p) => (
-              <option key={p} value={p}>
-                {p}× pace
+            {EXPORT_ASPECTS.map((a) => (
+              <option key={a.value} value={a.value}>
+                {a.label}
               </option>
             ))}
           </select>
+          {aspectCropPct >= 1 && (
+            <span
+              className="hidden text-xs text-amber-500 xl:inline"
+              title="The export cover-crops the recording to this shape. Choose Recording shape to keep the whole frame."
+            >
+              crops {aspectCropPct}%
+            </span>
+          )}
           <select
             value={spec.export?.resolution ?? "source"}
             onChange={(e) =>
@@ -1735,7 +1912,7 @@ export default function VideoEditor({
               })
             }
             title="Export resolution — the size of the final video. Match recording keeps the recording's own size (nothing stretched or shrunk). A bigger size can't add detail the recording never had. Changing it re-exports every scene."
-            className="rounded-lg border border-[var(--border)] bg-[var(--card)] px-2 py-1.5 text-xs text-[var(--text-2)]"
+            className={`${selectCls} hidden lg:block`}
           >
             {EXPORT_RESOLUTIONS.map((r) => (
               <option key={r.value} value={r.value}>
@@ -1743,6 +1920,15 @@ export default function VideoEditor({
               </option>
             ))}
           </select>
+          <span className="mx-1 h-5 w-px bg-[var(--border)]" />
+          {aiVideo && (
+            <Link href={`/ask-ai?p=${id}`} className={toolBtn} title="Change this video by chatting with AI">
+              ✨ Edit with AI
+            </Link>
+          )}
+          <Link href={`/projects/${id}/document`} className={toolBtn} title="The step-by-step document for this project">
+            Document
+          </Link>
           <ProjectAccess projectId={id} kind="video" />
           {!rendering && !showRender && render?.status === "done" && render.output_key && (
             <button
@@ -1750,29 +1936,144 @@ export default function VideoEditor({
               title="View or download the last generated video"
               className="btn btn-secondary btn-sm"
             >
-              ▶ Generated video
+              ▶ Last export
             </button>
           )}
-          <button
-            onClick={doRender}
-            disabled={rendering}
-            className="btn btn-primary btn-sm"
-          >
+          {rendering && render && ["pending", "running"].includes(render.status) && (
+            <button
+              onClick={() => void stopRender()}
+              className="btn btn-ghost btn-sm text-red-500"
+              title="Stop this export. Scenes already finished are kept for next time."
+            >
+              ✕ Cancel
+            </button>
+          )}
+          <button onClick={doRender} disabled={rendering} className="btn btn-primary btn-sm whitespace-nowrap">
             {rendering ? (
               <>
-                <Spinner /> Generating…
+                <Spinner /> {render?.status === "cancelling" ? "Stopping…" : `Exporting${typeof render?.progress === "number" ? ` ${Math.round(render.progress * 100)}%` : "…"}`}
               </>
             ) : (
-              "Generate Video"
+              "⤴ Export video"
             )}
           </button>
         </div>
       </header>
 
+      {/* action bar: AI and project-wide actions, then save state on the right */}
+      <div className="flex h-12 shrink-0 items-center gap-1 overflow-x-auto border-b border-[var(--border)] bg-[var(--card)] px-3">
+        <Menu
+          className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-[var(--brand)]/40 bg-[var(--brand-soft)] px-3 text-[13px] font-semibold text-[var(--brand)] hover:bg-[var(--brand)]/15 disabled:opacity-50"
+          disabled={rewriting !== null}
+          trigger={
+            <>
+              {rewriting === "all" || rewriting === "enhance" || rewriting === "gen" ? <Spinner className="h-3.5 w-3.5" /> : "✨"} AI Assist
+              <span className="text-[10px]">▾</span>
+            </>
+          }
+          items={[
+            { label: "Tighten the whole script", hint: "Remove filler and hedging, keep it demo-ready", icon: "✨", onClick: () => void enhance() },
+            ...TONES.map((t) => ({
+              label: `Rewrite all — ${t}`,
+              icon: "✎",
+              onClick: () => {
+                setTone(t);
+                void rewriteAll(TONE_INSTR[t]);
+              },
+            })),
+            "divider" as const,
+            { label: "Write lines for empty scenes", hint: "Looks at each scene's frame", icon: "✍", onClick: () => setGenAsk({ fillEmptyOnly: true }) },
+            { label: "Suggest zooms", hint: "Zoom in where the action is", icon: "⛶", onClick: () => { setInsp("Effects"); void aiZooms(); }, disabled: zoomBusy },
+          ]}
+        />
+        <span className="mx-1.5 h-5 w-px shrink-0 bg-[var(--border)]" />
+        <button onClick={() => setGenAsk({ fillEmptyOnly: true })} disabled={rewriting !== null} className={toolBtn} title="Write narration with AI">
+          ✍ Generate Script
+        </button>
+        <button onClick={() => setShowApplyScript(true)} disabled={!sessionId || rewriting !== null} className={toolBtn} title="Use a written script — the recording is re-analysed and the scenes rebuilt around it">
+          📄 Apply Script
+        </button>
+        <button onClick={() => setTab("Media")} className={`${toolBtn} ${tab === "Media" ? toolOn : ""}`} title="Logos, images, clips, title cards and music">
+          🖼 Import Media
+        </button>
+        <button
+          onClick={() => setSpec({ ...spec, captions: { enabled: !spec.captions.enabled } })}
+          className={`${toolBtn} ${spec.captions.enabled ? toolOn : ""}`}
+          title={spec.captions.enabled ? "Captions are on — click to turn off" : "Burn the narration in as captions"}
+          aria-pressed={spec.captions.enabled}
+        >
+          <span className="rounded border border-current px-0.5 text-[9px] font-bold leading-tight">CC</span> Auto Captions
+        </button>
+        <button onClick={() => setInsp("Voice")} className={`${toolBtn} ${insp === "Voice" ? toolOn : ""}`} title="Choose the AI voice">
+          🎤 Voice
+        </button>
+        <select
+          value={String(spec.pace ?? 1.0)}
+          onChange={(e) => setSpec({ ...spec, pace: Number(e.target.value) })}
+          title="Video pace — the same tempo for every scene. A single scene's speed is in the Scene inspector."
+          className={`${selectCls} ml-1 shrink-0`}
+        >
+          {[1, 1.1, 1.25, 1.5].map((p) => (
+            <option key={p} value={p}>
+              {p}× pace
+            </option>
+          ))}
+        </select>
+
+        <div className="ml-auto flex shrink-0 items-center gap-2 pl-3">
+          {!useOriginal && voiceStale && (
+            <button onClick={refreshVoice} disabled={saving || voiceLoading} className="btn btn-secondary btn-sm" title="Your edits change the narration — rebuild the preview voice">
+              {voiceLoading ? (
+                <>
+                  <Spinner /> Voice…
+                </>
+              ) : (
+                "↻ Refresh voice"
+              )}
+            </button>
+          )}
+          {dirty && (
+            <>
+              <button onClick={discard} disabled={saving} className="btn btn-ghost btn-sm">
+                Discard
+              </button>
+              <button onClick={() => void save()} disabled={saving} className="btn btn-primary btn-sm" title="Save your edits (⌘S)">
+                {saving ? "Saving…" : "Keep changes"}
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+
       {error && (
         <p className="mx-6 mt-3 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-600">
           {error}
         </p>
+      )}
+
+      {leaveTo && (
+        <ModalShell
+          title="Unsaved changes"
+          onClose={() => setLeaveTo(null)}
+          maxWidth="max-w-md"
+          footer={
+            <div className="ml-auto flex gap-2">
+              <button className="btn btn-ghost btn-sm" onClick={() => setLeaveTo(null)}>
+                Cancel
+              </button>
+              <button className="btn btn-ghost btn-sm text-red-500" onClick={() => void leave("discard")}>
+                Discard &amp; leave
+              </button>
+              <button className="btn btn-primary btn-sm" disabled={saving} onClick={() => void leave("save")}>
+                {saving ? "Saving…" : "Save & leave"}
+              </button>
+            </div>
+          }
+        >
+          <p className="text-sm text-[var(--text-2)]">
+            You have edits that aren&apos;t saved yet. Save them before leaving, or they will be lost.
+          </p>
+        </ModalShell>
       )}
 
       {showApplyScript && sessionId && (
@@ -1801,81 +2102,42 @@ export default function VideoEditor({
         />
       )}
 
-      {/* body: 35% script / 65% preview */}
+      {/* body: scenes · script · media | preview | inspector */}
       <div className="flex min-h-0 flex-1">
-        {/* LEFT — script / tools */}
-        <aside className="flex w-[35%] min-w-[340px] max-w-[560px] flex-col border-r border-[var(--border)] bg-[var(--card)]">
-          <nav className="flex items-center gap-1 border-b border-[var(--border)] px-3 py-2">
+        {/* LEFT — what the video is made of */}
+        <aside className="flex w-[250px] shrink-0 flex-col border-r border-[var(--border)] bg-[var(--card)] xl:w-[264px]">
+          <nav className="flex items-center gap-1 border-b border-[var(--border)] px-2">
             {SIDE_TABS.map((t) => (
-              <button
-                key={t}
-                onClick={() => setTab(t)}
-                className={`rounded-lg px-3 py-1.5 text-sm font-medium transition-colors ${tab === t
-                  ? "bg-[#1E8F8E]/10 text-[#1E8F8E]"
-                  : "text-[var(--text-2)] hover:bg-[var(--hover)]"
-                  }`}
-              >
+              <button key={t} onClick={() => setTab(t)} className={tabCls(tab === t)}>
                 {t}
               </button>
             ))}
-            {TOOL_TABS.includes(tab) && (
-              <div className="ml-auto flex items-center">
-                <button
-                  onClick={() => {
-                    setTab("Script");
-                    void save();
-                  }}
-                  disabled={saving}
-                  className="btn btn-sm bg-black text-white shadow-sm hover:bg-neutral-800"
-                >
-                  {saving ? "Saving…" : "Done"}
-                </button>
-              </div>
-            )}
           </nav>
 
+          {tab === "Scenes" ? (
+            <SceneList
+              spec={spec}
+              frames={frames}
+              timeline={liveTimeline}
+              selIdx={sel}
+              playingIdx={playing ? activeIdx : -1}
+              totalSec={(liveTimeline?.total_duration_ms ?? estimateOutputMs(spec)) / 1000}
+              onSelect={selectScene}
+              onAdd={() => {
+                addSegment();
+                setTab("Script");
+              }}
+              onEditScript={(i) => {
+                setTab("Script");
+                setEditIdx(i);
+              }}
+              onDuplicate={duplicateSegment}
+              onSkip={toggleSkip}
+              onMerge={(i) => mergeSegment(i - 1)}
+              onDelete={deleteSegment}
+            />
+          ) : (
           <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
-            {/* Discard / Keep changes on every tab — edits from Media, Zoom,
-                Background… used to sit unsaved with no way to save them
-                short of switching to Script, and a refresh dropped them. */}
-            {dirty && (
-              <div className="sticky top-0 z-10 -mx-4 -mt-4 mb-3 flex items-center gap-2 border-b border-[var(--border)] bg-[var(--card)] px-4 py-2.5">
-                <span className="text-xs font-medium text-amber-500">
-                  Unsaved edits
-                </span>
-                <div className="ml-auto flex items-center gap-2">
-                  <button
-                    onClick={discard}
-                    disabled={saving}
-                    className="btn btn-ghost btn-sm"
-                  >
-                    Discard
-                  </button>
-                  <button
-                    onClick={save}
-                    disabled={saving}
-                    className="btn btn-secondary btn-sm"
-                  >
-                    {saving ? "Saving…" : "Keep changes"}
-                  </button>
-                  {tab === "Script" && !useOriginal && voiceStale && (
-                    <button
-                      onClick={refreshVoice}
-                      disabled={saving || voiceLoading}
-                      className="btn btn-primary btn-sm"
-                    >
-                      {voiceLoading ? (
-                        <>
-                          <Spinner /> Voice…
-                        </>
-                      ) : (
-                        "↻ Refresh voice"
-                      )}
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
             {tab === "Script" && (
               <>
                 {(() => {
@@ -2072,7 +2334,7 @@ export default function VideoEditor({
                             </span>
                           );
                         })()}
-                        <div className="ml-auto flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
+                        <div className={`ml-auto flex items-center gap-0.5 transition-opacity group-hover:opacity-100 ${activeIdx === i ? "opacity-100" : "opacity-0"}`}>
                           <IconBtn
                             title="Edit"
                             onClick={() => setEditIdx(editIdx === i ? null : i)}
@@ -2081,7 +2343,7 @@ export default function VideoEditor({
                           </IconBtn>
                           <IconBtn
                             title="Voice"
-                            onClick={() => setTab("AI Voice")}
+                            onClick={() => setInsp("Voice")}
                           >
                             🎤
                           </IconBtn>
@@ -2231,55 +2493,6 @@ export default function VideoEditor({
               </>
             )}
 
-            {tab === "AI Voice" && (
-              <div className="space-y-3">
-                <VoicePanel
-                  value={spec.voice}
-                  onChange={(patch) =>
-                    setSpec({ ...spec, voice: { ...spec.voice, ...patch } })
-                  }
-                />
-                {!useOriginal && (
-                  <button
-                    onClick={refreshVoice}
-                    disabled={voiceLoading || saving}
-                    className={`btn btn-sm w-full ${voiceStale ? "btn-primary" : "btn-secondary"}`}
-                  >
-                    {voiceLoading ? (
-                      <>
-                        <Spinner /> Refreshing…
-                      </>
-                    ) : (
-                      "↻ Refresh voice"
-                    )}
-                  </button>
-                )}
-              </div>
-            )}
-
-            {tab === "Zoom" && (
-              <>
-                <ZoomPanel
-                  spec={spec}
-                  mutateSeg={mutateSeg}
-                  patchSpec={patchSpec}
-                  seekTo={seekTo}
-                  onSuggest={aiZooms}
-                  suggesting={zoomBusy}
-                  cur={cur}
-                />
-                {zoomNote && (
-                  <p className="mt-3 rounded-lg border border-[#D99A2B]/30 bg-[#D99A2B]/10 px-3 py-2 text-[12px] text-[var(--text-2)]">
-                    {zoomNote}
-                  </p>
-                )}
-              </>
-            )}
-
-            {tab === "Background" && (
-              <BackgroundPanel spec={spec} patchSpec={patchSpec} />
-            )}
-
             {tab === "Media" && (
               <MediaPanel
                 spec={spec}
@@ -2288,29 +2501,18 @@ export default function VideoEditor({
                 totalMs={totalMs}
                 selOverlay={selOverlay}
                 setSelOverlay={setSelOverlay}
+                videoAspect={videoAspect}
               />
             )}
 
-            {tab === "Elements" && (
-              <ElementsPanel
-                spec={spec}
-                selEl={selEl}
-                setSelEl={setSelEl}
-                addElement={addElement}
-                updateElement={updateElement}
-                deleteElement={deleteElement}
-                totalMs={totalMs}
-                cur={cur}
-                projectId={id}
-              />
-            )}
           </div>
+          )}
         </aside>
 
         {/* RIGHT — preview */}
-        <main className="flex min-w-0 flex-1 flex-col overflow-hidden p-4">
+        <main className="flex min-w-0 flex-1 flex-col overflow-hidden px-2 pb-1.5 pt-2">
           {showRender && render ? (
-            <div className="mx-auto w-full max-w-3xl">
+            <div className="mx-auto w-full max-w-6xl">
               <div className="mb-2 flex items-center gap-2 text-sm">
                 <span className="text-[var(--text-2)]">Generated video</span>
                 <span
@@ -2318,7 +2520,9 @@ export default function VideoEditor({
                     ? "bg-emerald-100 text-emerald-700"
                     : render.status === "error"
                       ? "bg-red-100 text-red-700"
-                      : "bg-amber-100 text-amber-700"
+                      : render.status === "cancelled"
+                        ? "bg-neutral-200 text-neutral-700"
+                        : "bg-amber-100 text-amber-700"
                     }`}
                 >
                   {render.status}
@@ -2345,7 +2549,7 @@ export default function VideoEditor({
                 <video
                   src={mediaUrl(render.output_key)}
                   controls
-                  className="w-full rounded-2xl bg-black shadow-sm"
+                  className="max-h-[62vh] w-full rounded-2xl bg-black shadow-sm"
                 />
               ) : (
                 <div className="flex items-center justify-center gap-2 rounded-2xl border border-[var(--border)] bg-[var(--card)] py-24 text-sm text-[var(--text-2)]">
@@ -2353,6 +2557,13 @@ export default function VideoEditor({
                     <span className="text-red-600">
                       {JSON.stringify(render.error_json)}
                     </span>
+                  ) : render.status === "cancelled" ? (
+                    <div className="max-w-md px-6 text-center">
+                      <p className="text-[var(--text)]">Export cancelled.</p>
+                      <p className="mt-1 text-[12px] text-[var(--text-3)]">
+                        Scenes finished before you stopped are saved — generating again picks up where it left off.
+                      </p>
+                    </div>
                   ) : (
                     <div className="w-full max-w-md px-6">
                       <div className="flex items-center gap-2 text-[var(--text)]">
@@ -2363,16 +2574,26 @@ export default function VideoEditor({
                         )}
                       </div>
                       <ProgressBar value={render.status === "pending" ? null : render.progress ?? null} className="mt-3" />
-                      <p className="mt-2 text-[12px] text-[var(--text-3)]">
-                        Only changed scenes are re-rendered. You can keep editing; the header shows progress.
-                      </p>
+                      <div className="mt-2 flex items-start gap-3">
+                        <p className="flex-1 text-[12px] text-[var(--text-3)]">
+                          Only changed scenes are re-rendered. You can keep editing; the header shows progress.
+                        </p>
+                        <button
+                          onClick={() => void stopRender()}
+                          disabled={render.status === "cancelling"}
+                          className="btn btn-ghost btn-sm shrink-0 text-red-500"
+                          title="Stop this export. Scenes already finished are kept for next time."
+                        >
+                          {render.status === "cancelling" ? "Stopping…" : "✕ Cancel"}
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>
               )}
             </div>
           ) : (
-            <div className="mx-auto flex min-h-0 w-full max-w-4xl flex-1 flex-col">
+            <div className="mx-auto flex min-h-0 w-full flex-1 flex-col">
               {/* preview */}
               <div ref={stageRef} className="flex min-h-0 flex-1 items-center justify-center">
                 {source ? (
@@ -2530,7 +2751,7 @@ export default function VideoEditor({
                           video itself, exactly as the renderer reads them */}
                       <PreviewOverlay
                         frame={frameSize}
-                        tab={tab}
+                        tab={insp === "Text" ? "Elements" : tab}
                         cropEditing={activeTool === "crop"}
                         crops={crops}
                         cropSel={cropEditIdx}
@@ -2575,14 +2796,21 @@ export default function VideoEditor({
               </div>
 
               {/* playback controls */}
-              <div className="mt-3 flex items-center gap-3 rounded-xl border border-[var(--border)] bg-[var(--card)] px-4 py-2.5">
+              <div className="mx-auto mt-2 flex w-full max-w-5xl items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--card)] px-3 py-1.5">
+                <button onClick={() => goScene(-1)} className="btn btn-ghost btn-sm px-2" title="Previous scene" aria-label="Previous scene">
+                  ⏮
+                </button>
                 <button
                   onClick={togglePlay}
                   disabled={holdPlay && !playing}
-                  title={holdPlay ? "Updating the AI voice for your edit…" : undefined}
-                  className="flex h-9 w-9 items-center justify-center rounded-full bg-[#1E8F8E] text-white shadow-sm disabled:cursor-not-allowed disabled:opacity-40"
+                  title={holdPlay ? "Updating the AI voice for your edit…" : playing ? "Pause (Space)" : "Play (Space)"}
+                  aria-label={playing ? "Pause" : "Play"}
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[var(--brand)] text-white shadow-sm hover:bg-[var(--brand-hover)] disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   {playing ? "❚❚" : "▶"}
+                </button>
+                <button onClick={() => goScene(1)} className="btn btn-ghost btn-sm px-2" title="Next scene" aria-label="Next scene">
+                  ⏭
                 </button>
                 <button
                   onClick={() => {
@@ -2608,9 +2836,11 @@ export default function VideoEditor({
                   value={Math.min(editEnd, cur)}
                   onChange={(e) => seekTo(Number(e.target.value))}
                   className="flex-1 accent-[#1E8F8E]"
+                  aria-label="Seek"
                 />
                 <select
                   value={rate}
+                  title="Preview playback speed (doesn't change the video)"
                   onChange={(e) => setRate(Number(e.target.value))}
                   className="rounded-lg border border-[var(--border)] bg-[var(--card)] px-2 py-1 text-xs"
                 >
@@ -2629,7 +2859,7 @@ export default function VideoEditor({
                 </button>
               </div>
 
-              <p className="mt-2 flex items-center justify-center gap-1.5 text-center text-[11px] text-[var(--text-3)]">
+              <p className="mt-1 flex items-center justify-center gap-1.5 text-center text-[11px] text-[var(--text-3)]">
                 {voiceLoading ? (
                   <>
                     <Spinner /> Preparing the AI voice…
@@ -2675,11 +2905,124 @@ export default function VideoEditor({
             </div>
           )}
         </main>
+
+        {/* RIGHT — inspector for the selected scene, the voice, the look */}
+        <aside className="flex w-[250px] shrink-0 flex-col border-l border-[var(--border)] bg-[var(--card)] xl:w-[256px]">
+          <nav className="flex items-center gap-0.5 border-b border-[var(--border)] px-2">
+            {INSP_TABS.map((t) => (
+              <button key={t} onClick={() => setInsp(t)} className={tabCls(insp === t)}>
+                {t}
+              </button>
+            ))}
+          </nav>
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            {insp === "Scene" && (
+              <SceneInspector
+                spec={spec}
+                idx={sel}
+                frameUrl={spec.segments[sel] ? sceneThumb(frames, spec.segments[sel]) : null}
+                timeline={liveTimeline}
+                curMs={cur * 1000}
+                sourceMs={dur * 1000}
+                voiceStale={voiceStale}
+                voiceLoading={voiceLoading}
+                rewriting={rewriting === sel}
+                rewriteOptions={TONES.map((t) => ({ label: `Rewrite — ${t}`, instruction: TONE_INSTR[t] }))}
+                onPatch={(patch) => mutateSeg(sel, patch)}
+                onStart={(ms) => resizeSegmentStart(sel, ms)}
+                onEnd={(ms) => resizeSegment(sel, ms)}
+                onSeek={(ms) => seekTo(ms / 1000)}
+                onSplit={() => splitSegment(sel, cur * 1000)}
+                onSkip={() => toggleSkip(sel)}
+                onDuplicate={() => duplicateSegment(sel)}
+                onMerge={sel > 0 ? () => mergeSegment(sel - 1) : undefined}
+                onDelete={() => deleteSegment(sel)}
+                onEditScript={() => {
+                  setTab("Script");
+                  setEditIdx(sel);
+                }}
+                onRewrite={(instruction) => void rewriteOne(sel, instruction)}
+                onRefreshVoice={() => void refreshVoice()}
+              />
+            )}
+
+            {insp === "Voice" && (
+              <div className="space-y-3 p-4">
+                <VoicePanel
+                  value={spec.voice}
+                  onChange={(patch) =>
+                    setSpec({ ...spec, voice: { ...spec.voice, ...patch } })
+                  }
+                />
+                {!useOriginal && (
+                  <button
+                    onClick={refreshVoice}
+                    disabled={voiceLoading || saving}
+                    className={`btn btn-sm w-full ${voiceStale ? "btn-primary" : "btn-secondary"}`}
+                  >
+                    {voiceLoading ? (
+                      <>
+                        <Spinner /> Refreshing…
+                      </>
+                    ) : (
+                      "↻ Refresh voice"
+                    )}
+                  </button>
+                )}
+                <p className="text-[11px] text-[var(--text-3)]">
+                  One voice for the whole video. To make one scene faster or slower, use Speed in the Scene tab.
+                </p>
+              </div>
+            )}
+
+            {insp === "Effects" && (
+              <div className="space-y-6 p-4">
+                <section>
+                  <h3 className="label mb-2">Zoom</h3>
+                  <ZoomPanel
+                    spec={spec}
+                    mutateSeg={mutateSeg}
+                    patchSpec={patchSpec}
+                    seekTo={seekTo}
+                    onSuggest={aiZooms}
+                    suggesting={zoomBusy}
+                    cur={cur}
+                  />
+                  {zoomNote && (
+                    <p className="mt-3 rounded-lg border border-[#D99A2B]/30 bg-[#D99A2B]/10 px-3 py-2 text-[12px] text-[var(--text-2)]">
+                      {zoomNote}
+                    </p>
+                  )}
+                </section>
+                <section className="border-t border-[var(--border)] pt-4">
+                  <h3 className="label mb-2">Background</h3>
+                  <BackgroundPanel spec={spec} patchSpec={patchSpec} />
+                </section>
+              </div>
+            )}
+
+            {insp === "Text" && (
+              <div className="p-4">
+                <ElementsPanel
+                  spec={spec}
+                  selEl={selEl}
+                  setSelEl={setSelEl}
+                  addElement={addElement}
+                  updateElement={updateElement}
+                  deleteElement={deleteElement}
+                  totalMs={totalMs}
+                  cur={cur}
+                  projectId={id}
+                />
+              </div>
+            )}
+          </div>
+        </aside>
       </div>
 
-      {/* tool chips — above the timeline. The grip on this row's top edge
-          resizes the overview timeline below (Trim/Crop views size themselves). */}
-      <div className="relative flex flex-wrap items-center gap-2 border-t border-[var(--border)] bg-[var(--card)] px-6 py-2.5">
+      {/* timeline toolbar. The grip on this row's top edge resizes the
+          overview timeline below (Trim/Crop views size themselves). */}
+      <div className="relative flex h-11 shrink-0 items-center gap-1 overflow-x-auto border-t border-[var(--border)] bg-[var(--card)] px-3">
         {activeTool === null && (
           <div
             onPointerDown={onTlHandleDown}
@@ -2693,74 +3036,81 @@ export default function VideoEditor({
             <span className="h-1 w-12 rounded-full bg-[var(--border)] transition-colors group-hover:bg-[#1E8F8E]" />
           </div>
         )}
-        {CHIPS.map((c, i) => {
-          const active =
-            (c.key === "Elements" && tab === "Elements") ||
-            (c.key === "trim" && activeTool === "trim") ||
-            (c.key === "crop" && activeTool === "crop");
-          const capOn = c.label === "Captions" && spec.captions.enabled;
-          const busy = c.key === "enhance" && rewriting === "enhance";
-          return (
-            <button
-              key={i}
-              disabled={c.soon || (c.key === "enhance" && rewriting !== null)}
-              title={
-                c.soon
-                  ? "Coming soon"
-                  : c.key === "enhance"
-                    ? "Tighten the whole script with AI"
-                    : c.label
-              }
-              onClick={() => {
-                if (c.soon) return;
-                if (c.key === "enhance") void enhance();
-                else if (c.key === "Captions")
-                  setSpec({
-                    ...spec,
-                    captions: { enabled: !spec.captions.enabled },
-                  });
-                else if (c.key === "trim") {
-                  // Trim swaps the timeline below to a focused single-track view
-                  // (inline, no popup) — click again to go back to the full timeline.
-                  pausePlayback();
-                  setActiveTool((t) => (t === "trim" ? null : "trim"));
-                  timelineRef.current?.scrollIntoView({
-                    behavior: "smooth",
-                    block: "end",
-                  });
-                } else if (c.key === "crop") {
-                  // Crop swaps the timeline below to a region-editing track (same
-                  // pattern as Trim) and shows a draggable box on the preview above.
-                  pausePlayback();
-                  if (activeTool !== "crop") {
-                    const list = cropList(spec);
-                    if (!list.length)
-                      setSpec({ ...spec, crops: [{ ...DEFAULT_CROP }] });
-                    setCropSel((sel) =>
-                      Math.min(sel, Math.max(0, list.length - 1)),
-                    );
-                    timelineRef.current?.scrollIntoView({
-                      behavior: "smooth",
-                      block: "end",
-                    });
-                  }
-                  setActiveTool((t) => (t === "crop" ? null : "crop"));
-                } else setTab(c.key as Tab);
-              }}
-              className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-sm font-medium transition-all ${active || capOn
-                ? "border-[#1E8F8E] bg-[#1E8F8E]/10 text-[#1E8F8E]"
-                : "border-[var(--border)] bg-[var(--bg)] text-[var(--text-2)] hover:bg-[var(--hover)]"
-                } ${c.soon ? "opacity-40" : ""}`}
-            >
-              {busy ? (
-                <Spinner />
-              ) : (
-                <span className="text-[13px]">{c.icon}</span>
-              )}
-              {c.label}
+        <button
+          onClick={() => activeIdx >= 0 && splitSegment(activeIdx, cur * 1000)}
+          disabled={!sceneActive}
+          className={toolBtn}
+          title="Split the scene at the playhead (S)"
+        >
+          ✂ Split
+        </button>
+        <button
+          onClick={() => {
+            // Trim swaps the timeline below to a focused single-track view
+            // (inline, no popup) — click again to go back to the full timeline.
+            pausePlayback();
+            setActiveTool((t) => (t === "trim" ? null : "trim"));
+          }}
+          className={`${toolBtn} ${activeTool === "trim" ? toolOn : ""}`}
+          title="Trim scenes edge to edge on a focused track"
+        >
+          [ ] Trim
+        </button>
+        <button
+          onClick={() => {
+            // Crop swaps the timeline below to a region-editing track (same
+            // pattern as Trim) and shows a draggable box on the preview above.
+            pausePlayback();
+            if (activeTool !== "crop") {
+              const list = cropList(spec);
+              if (!list.length) setSpec({ ...spec, crops: [{ ...DEFAULT_CROP }] });
+              setCropSel((s) => Math.min(s, Math.max(0, list.length - 1)));
+            }
+            setActiveTool((t) => (t === "crop" ? null : "crop"));
+          }}
+          className={`${toolBtn} ${activeTool === "crop" ? toolOn : ""}`}
+          title="Crop part of the frame"
+        >
+          ⛶ Crop
+        </button>
+        <button onClick={() => setInsp("Text")} className={`${toolBtn} ${insp === "Text" ? toolOn : ""}`} title="Text, boxes and images on the video">
+          T Text
+        </button>
+        <span className="mx-1 h-5 w-px shrink-0 bg-[var(--border)]" />
+        <button onClick={() => spec.segments[sel] && toggleSkip(sel)} disabled={!spec.segments[sel]} className={toolBtn} title="Leave the selected scene out of the video (it stays on the timeline)">
+          {spec.segments[sel]?.skipped ? "↩ Include" : "⤼ Skip"}
+        </button>
+        <button onClick={() => spec.segments[sel] && duplicateSegment(sel)} disabled={!spec.segments[sel]} className={toolBtn} title="Duplicate the selected scene">
+          ⧉ Duplicate
+        </button>
+        <button onClick={() => spec.segments[sel] && deleteSegment(sel)} disabled={!spec.segments[sel]} className={`${toolBtn} hover:text-red-500`} title="Delete the selected scene (Del)">
+          🗑 Delete
+        </button>
+        {activeTool === null && (
+          <div className="ml-auto flex shrink-0 items-center gap-1.5 pl-3 text-[var(--text-2)]">
+            <span className="text-xs">Zoom</span>
+            <button onClick={() => setTlZoom((z) => Math.max(1, +(z / 1.5).toFixed(2)))} className={`${toolBtn} w-7 justify-center px-0`} aria-label="Zoom out">
+              −
             </button>
-          );
-        })}
+            <input
+              type="range"
+              min={1}
+              max={12}
+              step={0.25}
+              value={tlZoom}
+              onChange={(e) => setTlZoom(Number(e.target.value))}
+              className="w-28 accent-[var(--brand)]"
+              aria-label="Timeline zoom"
+              title="Zoom the timeline (Ctrl/⌘ + scroll on it)"
+            />
+            <button onClick={() => setTlZoom((z) => Math.min(12, +(z * 1.5).toFixed(2)))} className={`${toolBtn} w-7 justify-center px-0`} aria-label="Zoom in">
+              +
+            </button>
+            <button onClick={() => setTlZoom(1)} className={toolBtn} title="Fit the whole video in view">
+              Fit
+            </button>
+          </div>
+        )}
       </div>
 
       {/* TIMELINE — Trim/Crop swap in a focused single-track view; otherwise the
@@ -2815,15 +3165,20 @@ export default function VideoEditor({
         <TimelineTracks
           sectionRef={timelineRef}
           spec={spec}
+          frames={frames}
           source={source}
           totalMs={totalMs}
           cur={cur}
           dur={dur}
+          playing={playing}
           activeIdx={activeIdx}
+          selIdx={sel}
           useOriginal={!!useOriginal}
           tlZoom={tlZoom}
+          setTlZoom={setTlZoom}
           height={tlHeight}
           seekTo={seekTo}
+          onSelect={selectScene}
           onMove={moveSegment}
           onResize={resizeSegment}
           onResizeStart={resizeSegmentStart}
@@ -3738,18 +4093,33 @@ function ElementsPanel({
   );
 }
 
+// Ruler steps (seconds) — the smallest one that leaves room for a label wins.
+const RULER_STEPS = [0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600];
+const RULER_MIN_PX = 72;
+const TL_ZOOM_MAX = 12;
+
+// The overview timeline. Every row shares ONE horizontal scroller (they used
+// to scroll separately and drift out of line), positions are % of the zoomed
+// inner width so the blocks' drag maths ([data-track] width) is unchanged, and
+// Ctrl/⌘ + wheel zooms around the pointer. While playing, the view follows the
+// playhead.
 function TimelineTracks({
   sectionRef,
   spec,
+  frames,
   source,
   totalMs,
   cur,
   dur,
+  playing,
   activeIdx,
+  selIdx,
   useOriginal,
   tlZoom,
+  setTlZoom,
   height,
   seekTo,
+  onSelect,
   onMove,
   onResize,
   onResizeStart,
@@ -3759,15 +4129,20 @@ function TimelineTracks({
 }: {
   sectionRef?: React.RefObject<HTMLElement>;
   spec: EditSpec;
+  frames: Frame[];
   source: string | null;
   totalMs: number;
   cur: number;
   dur: number;
+  playing: boolean;
   activeIdx: number;
+  selIdx: number;
   useOriginal: boolean;
   tlZoom: number;
+  setTlZoom: (z: number) => void;
   height: number; // max height of the tracks area, in px
   seekTo: (s: number) => void;
+  onSelect: (i: number) => void;
   onMove: (i: number, startMs: number) => void;
   onResize: (i: number, endMs: number) => void;
   onResizeStart: (i: number, startMs: number) => void;
@@ -3775,22 +4150,76 @@ function TimelineTracks({
   onOverlayRange: (id: string, startMs: number, endMs: number) => void;
   onOverlaySelect: (id: string) => void;
 }) {
-  const frames = useFilmstrip(source, 24);
   const peaks = useWaveform(source, 400);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const [viewW, setViewW] = useState(0);
+  const zoomRef = useRef(tlZoom);
+  zoomRef.current = tlZoom;
+  const scrub = useRef(false);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => setViewW(el.clientWidth));
+    ro.observe(el);
+    setViewW(el.clientWidth);
+    // native listener: React's wheel handler is passive and can't stop the page scroll
+    const onWheel = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      const old = zoomRef.current;
+      const next = Math.min(TL_ZOOM_MAX, Math.max(1, old * (e.deltaY < 0 ? 1.15 : 1 / 1.15)));
+      const x = e.clientX - el.getBoundingClientRect().left;
+      const anchor = (el.scrollLeft + x) / (el.clientWidth * old); // 0..1 under the pointer
+      setTlZoom(Math.round(next * 100) / 100);
+      requestAnimationFrame(() => {
+        el.scrollLeft = anchor * el.clientWidth * next - x;
+      });
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      ro.disconnect();
+      el.removeEventListener("wheel", onWheel);
+    };
+  }, [setTlZoom]);
+
+  // keep the playhead in view — while playing, and after a seek or scene pick
+  // lands it off-screen (not while scrubbing the ruler, which is in view anyway)
+  const innerW = viewW * tlZoom;
+  const headX = (cur * 1000 / totalMs) * innerW;
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || tlZoom <= 1 || scrub.current) return;
+    if (headX < el.scrollLeft || headX > el.scrollLeft + el.clientWidth - 40)
+      el.scrollLeft = Math.max(0, headX - (playing ? 80 : el.clientWidth / 3));
+  }, [headX, playing, tlZoom]);
+
+  const totalSec = totalMs / 1000;
+  const pxPerSec = innerW / Math.max(0.001, totalSec);
+  const step = RULER_STEPS.find((s) => s * pxPerSec >= RULER_MIN_PX) ?? RULER_STEPS[RULER_STEPS.length - 1];
+  const ticks: number[] = [];
+  for (let t = 0; t <= totalSec + 1e-6 && ticks.length < 2000; t += step) ticks.push(t);
+  const tickLabel = (t: number) => (step < 1 ? `${mmss(t)}.${Math.round((t % 1) * 10)}` : mmss(t));
+
+  // drag on the ruler to scrub
+  const seekAt = (e: React.PointerEvent<HTMLDivElement>) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    const f = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+    seekTo(f * totalSec);
+  };
+
   const blocks = spec.segments.map((s, i) => {
     const left = (s.source_start_ms / totalMs) * 100;
     const width = Math.max(
-      1.5,
-      ((Math.max(s.source_end_ms, s.source_start_ms + 400) -
-        s.source_start_ms) /
-        totalMs) *
-      100,
+      0.4,
+      ((Math.max(s.source_end_ms, s.source_start_ms + 400) - s.source_start_ms) / totalMs) * 100,
     );
     return { s, i, left, width, text: eff(s) };
   });
-  const ROWS: { label: string; render: () => React.ReactNode }[] = [
+  const ROWS: { label: string; icon: string; render: () => React.ReactNode }[] = [
     {
       label: "Video",
+      icon: "▣",
       render: () => (
         <>
           {/* real frame thumbnails behind the selectable/draggable scene blocks */}
@@ -3800,9 +4229,10 @@ function TimelineTracks({
               key={b.s.step_id}
               b={b}
               totalMs={totalMs}
-              active={activeIdx === b.i}
+              active={selIdx === b.i}
+              live={activeIdx === b.i}
               skipped={!!b.s.skipped}
-              onSeek={() => seekTo(b.s.source_start_ms / 1000)}
+              onSeek={() => onSelect(b.i)}
               onMove={(startMs) => onMove(b.i, startMs)}
               onResize={(endMs) => onResize(b.i, endMs)}
               onResizeStart={(startMs) => onResizeStart(b.i, startMs)}
@@ -3813,6 +4243,7 @@ function TimelineTracks({
     },
     {
       label: "Audio",
+      icon: "〰",
       render: () => (
         <div className="absolute inset-x-1 top-1/2 h-7 -translate-y-1/2 text-[var(--brand-2)]">
           <Waveform peaks={peaks} className="opacity-80" />
@@ -3821,6 +4252,7 @@ function TimelineTracks({
     },
     {
       label: "Voice",
+      icon: "🎙",
       render: () =>
         useOriginal
           ? null
@@ -3828,14 +4260,15 @@ function TimelineTracks({
             <TlBlock
               key={b.s.step_id}
               b={b}
-              active={false}
-              onClick={() => seekTo(b.s.source_start_ms / 1000)}
+              active={selIdx === b.i}
+              onClick={() => onSelect(b.i)}
               tone="voice"
             />
           )),
     },
     {
       label: "Captions",
+      icon: "CC",
       render: () =>
         spec.captions.enabled
           ? blocks.map((b) => (
@@ -3843,7 +4276,7 @@ function TimelineTracks({
               key={b.s.step_id}
               b={b}
               active={false}
-              onClick={() => seekTo(b.s.source_start_ms / 1000)}
+              onClick={() => onSelect(b.i)}
               tone="cap"
               label={b.text}
             />
@@ -3852,6 +4285,7 @@ function TimelineTracks({
     },
     {
       label: "Media",
+      icon: "🖼",
       render: () => (
         <TlMediaTrack
           spec={spec}
@@ -3865,6 +4299,7 @@ function TimelineTracks({
     },
     {
       label: "Zoom",
+      icon: "⛶",
       render: () => (
         <>
           {/* standalone timeline zooms: fixed-duration blocks, drag to move */}
@@ -3914,60 +4349,75 @@ function TimelineTracks({
       });
   }
 
+  const ROW_H = "h-9";
   return (
     <section
       ref={sectionRef}
-      className={`border-t border-[var(--border)] bg-[var(--card)] px-6 ${height > 0 ? "py-3" : "py-0"}`}
+      className="shrink-0 overflow-y-auto border-t border-[var(--border)] bg-[var(--card)]"
+      // height comes from the grip above the timeline toolbar (see tlHeight in VideoEditor)
+      style={{ maxHeight: height > 0 ? height + 36 : 0 }}
     >
-      {/* Undo/Redo/Split/Skip/Duplicate/Delete/Zoom live in Trim mode only — this
-          overview timeline is drag-to-move/resize plus click-to-seek. */}
-      {/* ruler — folds away with the tracks when the panel is dragged shut */}
-      <div
-        className="relative ml-20 overflow-hidden text-[10px] text-[var(--text-3)]"
-        style={{ height: height > 0 ? 16 : 0 }}
-      >
-        {Array.from({ length: 11 }).map((_, i) => (
-          <span
-            key={i}
-            style={{ left: `${(i / 10) * 100}%` }}
-            className="absolute -translate-x-1/2"
-          >
-            {mmss(((totalMs / 1000) * i) / 10)}
-          </span>
-        ))}
-      </div>
-
-      {/* tracks */}
-      {/* height comes from the grip above the tool chips (see tlHeight in VideoEditor) */}
-      <div
-        className={`space-y-1.5 overflow-y-auto ${height > 0 ? "pt-1" : "pt-0"}`}
-        style={{ maxHeight: height }}
-      >
-        {ROWS.map((row) => (
-          <div key={row.label} className="flex items-stretch gap-2">
-            <div className="flex w-[72px] flex-none items-center text-xs font-medium text-[var(--text-2)]">
+      <div className="flex pb-2">
+        {/* track labels */}
+        <div className="w-[104px] shrink-0 border-r border-[var(--border)]">
+          <div className="sticky top-0 z-20 h-7 border-b border-[var(--border)] bg-[var(--card)]" />
+          {ROWS.map((row) => (
+            <div key={row.label} className={`mt-1.5 flex ${ROW_H} items-center gap-2 px-3 text-xs font-medium text-[var(--text-2)]`}>
+              <span className="w-4 text-center text-[11px] text-[var(--text-3)]">{row.icon}</span>
               {row.label}
             </div>
-            <div className="relative h-10 flex-1 overflow-x-auto rounded-lg bg-[var(--bg)]">
-              <div
-                data-track
-                className="relative h-full"
-                style={{ width: `${tlZoom * 100}%`, minWidth: "100%" }}
-              >
-                {row.render()}
-                {/* playhead */}
-                {dur > 0 && (
-                  <div
-                    style={{
-                      left: `${Math.min(100, (cur / (totalMs / 1000)) * 100)}%`,
-                    }}
-                    className="pointer-events-none absolute top-0 z-10 h-full w-0.5 bg-[#1E8F8E]"
-                  />
-                )}
-              </div>
+          ))}
+        </div>
+
+        {/* one scroller for the ruler and every row */}
+        <div ref={scrollRef} className="min-w-0 flex-1 overflow-x-auto overflow-y-hidden">
+          <div className="relative px-0" style={{ width: `${tlZoom * 100}%`, minWidth: "100%" }}>
+            {/* ruler: click or drag to scrub */}
+            <div
+              className="sticky top-0 z-20 h-7 cursor-pointer select-none border-b border-[var(--border)] bg-[var(--card)] text-[10px] text-[var(--text-3)]"
+              onPointerDown={(e) => {
+                scrub.current = true;
+                e.currentTarget.setPointerCapture(e.pointerId);
+                seekAt(e);
+              }}
+              onPointerMove={(e) => scrub.current && seekAt(e)}
+              onPointerUp={() => (scrub.current = false)}
+              onPointerCancel={() => (scrub.current = false)}
+            >
+              {ticks.map((t) => (
+                <div key={t} className="absolute inset-y-0" style={{ left: `${(t / totalSec) * 100}%` }}>
+                  <span className="absolute bottom-0 h-2 w-px bg-[var(--border-strong)]" />
+                  {[1, 2, 3, 4].map((k) => (
+                    <span
+                      key={k}
+                      className="absolute bottom-0 h-1 w-px bg-[var(--border)]"
+                      style={{ left: (k * step * pxPerSec) / 5 }}
+                    />
+                  ))}
+                  <span className="absolute left-1 top-1 whitespace-nowrap">{tickLabel(t)}</span>
+                </div>
+              ))}
             </div>
+
+            {ROWS.map((row) => (
+              <div key={row.label} data-track className={`relative mt-1.5 ${ROW_H} rounded-lg bg-[var(--bg)]`}>
+                {row.render()}
+              </div>
+            ))}
+
+            {/* playhead across the ruler and every row */}
+            {dur > 0 && (
+              <div
+                style={{ left: `${Math.min(100, (cur / totalSec) * 100)}%` }}
+                className="pointer-events-none absolute bottom-0 top-0 z-30 w-0.5 -translate-x-1/2 bg-[var(--brand)]"
+              >
+                <span className="absolute -top-0 left-1/2 -translate-x-1/2 whitespace-nowrap rounded bg-[var(--brand)] px-1 py-px font-mono text-[9px] text-white">
+                  {clock(cur)}
+                </span>
+              </div>
+            )}
           </div>
-        ))}
+        </div>
       </div>
     </section>
   );
@@ -4935,6 +5385,7 @@ function DraggableBlock({
   b,
   totalMs,
   active,
+  live,
   skipped,
   onSeek,
   onMove,
@@ -4943,7 +5394,8 @@ function DraggableBlock({
 }: {
   b: { s: EditSegment; i: number; left: number; width: number; text: string };
   totalMs: number;
-  active: boolean;
+  active: boolean; // selected: handles always shown
+  live?: boolean; // under the playhead
   skipped?: boolean;
   onSeek: () => void;
   onMove: (startMs: number) => void;
@@ -4957,6 +5409,7 @@ function DraggableBlock({
     trackW: number;
     moved: boolean;
   } | null>(null);
+  const [dragMode, setDragMode] = useState<null | "move" | "resize" | "resize-start">(null);
 
   const begin =
     (mode: "move" | "resize" | "resize-start") =>
@@ -4983,7 +5436,10 @@ function DraggableBlock({
     const d = drag.current;
     if (!d) return;
     const deltaMs = ((e.clientX - d.startX) / d.trackW) * totalMs;
-    if (Math.abs(e.clientX - d.startX) > 3) d.moved = true;
+    if (Math.abs(e.clientX - d.startX) > 3 && !d.moved) {
+      d.moved = true;
+      setDragMode(d.mode);
+    }
     const len = b.s.source_end_ms - b.s.source_start_ms;
     if (d.mode === "move") {
       onMove(Math.max(0, Math.min(d.orig + deltaMs, totalMs - len)));
@@ -5004,38 +5460,57 @@ function DraggableBlock({
   const end = () => {
     const d = drag.current;
     drag.current = null;
+    setDragMode(null);
     if (d && !d.moved) onSeek(); // treat a non-drag as a click-to-seek
   };
 
+  const lenS = (b.s.source_end_ms - b.s.source_start_ms) / 1000;
+  const handle = `absolute top-0 z-10 flex h-full w-3 cursor-ew-resize items-center justify-center bg-[var(--brand)] transition-opacity ${active ? "opacity-100" : "opacity-0 group-hover/blk:opacity-80"}`;
   return (
     <div
       onPointerDown={begin("move")}
       onPointerMove={move}
       onPointerUp={end}
       style={{ left: `${b.left}%`, width: `${b.width}%` }}
-      className={`group/blk absolute inset-y-0 flex cursor-grab items-end overflow-hidden rounded-md px-1 pb-0.5 text-[10px] font-medium text-white ring-1 ring-inset active:cursor-grabbing ${skipped
+      className={`group/blk absolute inset-y-0 flex cursor-grab items-end overflow-visible rounded-md px-1 pb-0.5 text-[10px] font-medium text-white ring-1 ring-inset active:cursor-grabbing ${skipped
         ? "bg-[repeating-linear-gradient(45deg,rgba(17,24,39,.55),rgba(17,24,39,.55)_6px,rgba(154,161,178,.55)_6px,rgba(154,161,178,.55)_12px)] ring-[var(--border-strong)]"
-        : "bg-[#1E8F8E]/10 ring-[#1E8F8E]/30 hover:bg-[#1E8F8E]/20"
-        } ${active ? "ring-2 ring-[#1E8F8E]" : ""}`}
-      title={skipped ? `Skipped — ${b.text}` : b.text}
+        : active
+          ? "bg-[var(--brand)]/15 ring-2 ring-[var(--brand)]"
+          : "bg-[#1E8F8E]/10 ring-[#1E8F8E]/30 hover:bg-[#1E8F8E]/20"
+        } ${live && !active ? "ring-[var(--brand)]/70" : ""}`}
+      title={skipped ? `Skipped — ${b.text}` : `${b.i + 1}. ${b.text || "(no narration)"} — drag to move, edges to trim`}
     >
-      <span className="pointer-events-none truncate rounded bg-black/45 px-1 leading-tight backdrop-blur-[1px]">
-        {skipped ? "⤼ skipped" : b.text}
+      <span className="pointer-events-none mx-2 truncate rounded bg-black/55 px-1 leading-tight backdrop-blur-[1px]">
+        {skipped ? "⤼ skipped" : `${b.i + 1}${b.text ? ` · ${b.text}` : ""}`}
       </span>
+      {dragMode && (
+        <span className="pointer-events-none absolute -top-6 left-1/2 z-40 -translate-x-1/2 whitespace-nowrap rounded bg-[var(--text)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--bg)] shadow">
+          {dragMode === "resize-start"
+            ? `in ${mmss(b.s.source_start_ms / 1000)}.${Math.floor((b.s.source_start_ms % 1000) / 100)}`
+            : dragMode === "resize"
+              ? `out ${mmss(b.s.source_end_ms / 1000)}.${Math.floor((b.s.source_end_ms % 1000) / 100)}`
+              : mmss(b.s.source_start_ms / 1000)}{" "}
+          · {lenS.toFixed(1)}s
+        </span>
+      )}
       <span
         onPointerDown={begin("resize-start")}
         onPointerMove={move}
         onPointerUp={end}
-        className="absolute left-0 top-0 h-full w-2 cursor-ew-resize rounded-l-md bg-[#1E8F8E]/50 opacity-0 transition-opacity group-hover/blk:opacity-100"
-        title="Trim start"
-      />
+        className={`${handle} left-0 rounded-l-md`}
+        title="Drag to trim the start"
+      >
+        <span className="h-3 w-px bg-white/80" />
+      </span>
       <span
         onPointerDown={begin("resize")}
         onPointerMove={move}
         onPointerUp={end}
-        className="absolute right-0 top-0 h-full w-2 cursor-ew-resize rounded-r-md bg-[#1E8F8E]/50 opacity-0 transition-opacity group-hover/blk:opacity-100"
-        title="Trim end"
-      />
+        className={`${handle} right-0 rounded-r-md`}
+        title="Drag to trim the end"
+      >
+        <span className="h-3 w-px bg-white/80" />
+      </span>
     </div>
   );
 }

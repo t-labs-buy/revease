@@ -36,6 +36,7 @@ from app.models import (
     RenderJob,
     Share,
     Skill,
+    StudioProject,
     Transcript,
     User,
     VideoProject,
@@ -176,15 +177,17 @@ def delete_project_cascade(db: Session, project: Project) -> tuple[list[str], li
     db.execute(sa_delete(ProjectCollaborator).where(ProjectCollaborator.project_id == project_id))
     db.execute(sa_delete(AutoEditJob).where(AutoEditJob.project_id == project_id))
     db.execute(sa_delete(AutoRecordRun).where(AutoRecordRun.project_id == project_id))
+    db.execute(sa_delete(StudioProject).where(StudioProject.project_id == project_id))
 
     # sessions + graphs (and their events/assets) cascade from the project row
     db.delete(project)
     return sess_ids, vp_ids
 
 
-def purge_media(sess_ids: list[str], vp_ids: list[str]) -> None:
+def purge_media(sess_ids: list[str], vp_ids: list[str], project_id: str | None = None) -> None:
     """Best-effort media cleanup — never fail a delete over leftover files."""
-    for key in [*(f"sessions/{sid}/" for sid in sess_ids), *(f"renders/{vid}/" for vid in vp_ids)]:
+    for key in [*(f"sessions/{sid}/" for sid in sess_ids), *(f"renders/{vid}/" for vid in vp_ids),
+                *([f"studio/{project_id}/"] if project_id else [])]:
         try:
             store.delete_prefix(key)
         except Exception as e:  # noqa: BLE001 - a leftover file must not fail a delete

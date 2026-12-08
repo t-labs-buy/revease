@@ -14,6 +14,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { createPortal } from "react-dom";
 import { listArticles, listProjects, listSessions, mediaUrl, type Project, type Session } from "@/lib/api";
 import { CaptureModal, type CaptureIntent } from "@/components/CaptureModal";
@@ -110,6 +111,7 @@ export default function Home() {
   const searchRef = useRef<HTMLInputElement>(null);
   const topBarSlot = useTopBarSlot();
   const { user } = useAuth();
+  const router = useRouter();
   // First name if they gave one, else the email's local part — never "User".
   const displayName = (user?.name?.trim().split(/\s+/)[0] || user?.email?.split("@")[0]) ?? "";
 
@@ -202,6 +204,12 @@ export default function Home() {
 
   const CREATE: { title: string; desc: string; icon: JSX.Element; onClick: () => void; soon?: boolean }[] = [
     {
+      title: "AI video",
+      desc: "From a description or a PowerPoint to a narrated video.",
+      icon: <IconSparkles width={22} height={22} />,
+      onClick: () => router.push("/ask-ai"),
+    },
+    {
       title: "Record screen",
       desc: "Capture your screen and microphone. AI handles the rest.",
       icon: <IconVideo width={22} height={22} />,
@@ -210,7 +218,7 @@ export default function Home() {
     {
       title: "Create video",
       desc: "Polished video with AI voiceover, auto-zoom and captions.",
-      icon: <IconSparkles width={22} height={22} />,
+      icon: <IconPlay width={20} height={20} />,
       onClick: () => open("video"),
     },
     {
@@ -299,7 +307,7 @@ export default function Home() {
             <h2 className="mt-1.5 text-[18px] font-semibold tracking-tight text-[var(--text)]">
               What do you want to create?
             </h2>
-            <div className="mt-4 grid gap-3 sm:grid-cols-3">
+            <div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
               {CREATE.map((c) => (
                 <button
                   key={c.title}

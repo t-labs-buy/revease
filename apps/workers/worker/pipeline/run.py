@@ -344,8 +344,10 @@ def run_pipeline(session_id: str, token: str | None = None) -> dict[str, Any]:
             new_name, source = suggest_title(transcript.text, graph.get("steps", []))
             proj = db.get(Project, sess.project_id)
             # An AI title may replace any name; the offline heuristic only replaces
-            # an automatic placeholder, so it never downgrades a good name.
-            if new_name and proj is not None and (source == "llm" or is_placeholder_name(proj.name)):
+            # an automatic placeholder, so it never downgrades a good name. A name
+            # the user typed (name_locked) is never replaced.
+            if (new_name and proj is not None and not proj.name_locked
+                    and (source == "llm" or is_placeholder_name(proj.name))):
                 proj.name = new_name
                 db.commit()
         except Exception:

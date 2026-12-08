@@ -18,6 +18,11 @@ os.environ["REFRACT_AUTH_ALLOWED_EMAIL_DOMAIN"] = ""  # allow mock test domains
 # Set-but-empty, so a repo .env that configures an endpoint cannot switch it on.
 os.environ["OTEL_EXPORTER_OTLP_ENDPOINT"] = ""
 
+# Set-but-empty beats the repo .env (popping the variable does not): with a real key
+# there, the "no key" tests failed and the suite made billed AI calls.
+for _key in ("ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "OPENROUTER_MANAGEMENT_KEY", "OPENAI_API_KEY"):
+    os.environ[f"REFRACT_{_key}"] = ""
+
 from app.db import init_db  # noqa: E402
 
 init_db()

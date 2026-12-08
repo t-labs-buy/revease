@@ -79,3 +79,45 @@ def test_auto_session_builds_graph_from_agent_log_and_transcript():
         assert sess.status == "ready" and run.status == "ready"
     finally:
         db.close()
+
+
+def _auto_session(db, p: Project) -> CaptureSession:
+    sess = CaptureSession(project_id=p.id, source_type="auto", telemetry="present",
+                          status="captured", duration_ms=4000)
+    db.add(sess)
+    db.commit()
+    db.refresh(sess)
+    db.add(Event(session_id=sess.id, seq=0, type="click", t_ms=500, selector="#b0",
+                 text="Item 0", bbox_json=[0, 0, 8, 8]))
+    db.add(AutoRecordRun(
+        project_id=p.id, session_id=sess.id, status="capture_done",
+        coverage_plan_json=[{"id": "p1", "text": "Home", "status": "done"}],
+        transcript_text="Open the home page.",
+        agent_log_json=[{"index": 0, "action": "click", "ok": True, "target": "Home",
+                         "intent": "Open home", "screen_name": "Home", "selector": "#b0",
+                         "bbox": [0, 0, 8, 8], "plan_item_id": "p1"}],
+    ))
+    db.commit()
+    return sess
+
+
+def test_auto_title_never_replaces_a_name_the_user_typed(monkeypatch):
+    """A rename locks the name: even an AI title (which may replace any other
+    name) leaves it alone on re-processing."""
+    import app.titles
+
+    monkeypatch.setattr(app.titles, "suggest_title", lambda text, steps: ("AI title", "llm"))
+    db = SessionLocal()
+    try:
+        free = _project(db, name="Screen Recording 2026-11-04 at 10.00.00")
+        locked = _project(db, name="My onboarding demo")
+        locked.name_locked = 1
+        db.commit()
+        for p in (free, locked):
+            run_pipeline(_auto_session(db, p).id)
+        db.refresh(free)
+        db.refresh(locked)
+        assert free.name == "AI title"
+        assert locked.name == "My onboarding demo"
+    finally:
+        db.close()
