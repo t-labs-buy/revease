@@ -2,11 +2,15 @@
 
 The live deployment. Host `13.204.129.141` (`ssh ivolve_cloud`), deploy root
 `~/apps/revease`. **URL: http://13.204.129.141:8020** (see "Why one port" for who
-can reach it). Running **v9** (2026-11-12, `deploy/ivolve-cloud` = PR #11 + Usage Tracker; v8
+can reach it). Running **v10** (2026-12-09, `deploy/ivolve-cloud` = AI Video studio, link
+recording, reference looks and editor feedback fixes on top of v9; v9 2026-11-12; v8
 2026-09-28/2026-10-14; v3 since 2026-09-24): object storage (MinIO), Postgres, separate
 media/light workers, live progress, AI documentation, Usage Tracker spans, in-app feedback,
-project rename. Roll back with `TAG=v8 docker compose up -d` (`.env.bak-v8` is the pre-v9 `.env`,
-`pre-v9-db.pgdump` the pre-v9 database; v9 only adds `feedback` and `projects.name_locked`).
+project rename, AI Video (`/ask-ai`; the worker image ships Chromium at `REFRACT_CHROME_PATH`).
+Roll back with `TAG=v9 docker compose up -d` (`.env.bak-v9` is the pre-v10 `.env`,
+`pre-v10-db.pgdump` the pre-v10 database; v10 only adds the `studio_projects` table).
+Optional: `REFRACT_STUDIO_MODEL` picks a cheaper OpenRouter model for storyboards (unset = the
+main model).
 
 **`./build.sh` cannot source this `.env`**: the `OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer …`
 line has a space, so bash runs the key as a command and the build stops. Until that is fixed, run
@@ -228,6 +232,11 @@ docker compose up -d --remove-orphans && docker exec revease-edge nginx -s reloa
 
 ## Verified
 
+- **2026-12-09 (v10)**: healthz, web on :8020, `/ask-ai` and https://revease.ivolve.cloud 200;
+  `studio_projects` created, existing projects/users intact; headless Chromium renders in the
+  worker; LLM provider OpenRouter. Images were built 2026-12-08 and checked file-for-file
+  against the deployed commit before the switch. Postgres was recreated too (its container
+  pointed at a dangling image id; compose re-resolved `postgres:16-alpine`, same volume).
 - **2026-11-12 (v9)**: healthz, web on :8020 and https://revease.ivolve.cloud 200; schema
   migrated additively (`projects.name_locked`, `feedback`); both workers ready, beat running;
   LLM provider OpenRouter; OTLP endpoint set in api.
